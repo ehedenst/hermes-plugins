@@ -10,9 +10,9 @@ Connects this Hermes to one or more a2a-switchboard gateways:
 
 Configuration surface:
   - settings.yaml (rendered to plugins.entries.a2a-switchboard.settings in
-    ~/.hermes/config.yaml): gateway URLs + aliases, peer name, public_url,
+    $HERMES_HOME/config.yaml): gateway URLs + aliases, peer name, public_url,
     heartbeat/idle knobs, gateway_only.
-  - ~/.hermes/.env (REQUIRED for anything credential-shaped):
+  - $HERMES_HOME/.env (REQUIRED for anything credential-shaped):
       A2A_SWITCHBOARD_TOKENS         name=<alias>:token=<agw_...>;...   (secrets)
       A2A_SWITCHBOARD_UPSTREAM_TOKEN  your inbound-server bearer token   (secret)
       A2A_SWITCHBOARD_CALLER_TOKENS   optional pre-seeded caller tokens  (secrets)
@@ -164,6 +164,7 @@ class _Runtime:
                 upstream_token=upstream,
                 public_url=gw_public,
                 card=_agent_card(),
+                local_port=local_port,
             )
             ok = client.register(force=True)
             with self._lock:

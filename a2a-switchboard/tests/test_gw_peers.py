@@ -47,7 +47,7 @@ class Board(BaseHTTPRequestHandler):
                 {"name": "gateway", "url": "/peer/gateway/", "skills": []},
                 {"name": "alice", "url": "/peer/alice/", "skills": ["code", {"id": "research"}]},
                 {"name": "me", "url": "/peer/me/"},
-                {"name": "evil", "url": "http://10.9.9.9:9900/"},
+                {"name": "evil", "url": "http://evil.example:9900/"},
                 {"name": "..", "url": "/peer/../"},
             ]})
         elif self.path == "/peer/bob/.well-known/agent-card.json":
@@ -105,7 +105,7 @@ class GwPeersTest(unittest.TestCase):
 
     def test_rpc_url_pinned(self):
         base = f"{self.board}/peer/alice/"
-        self.assertEqual(self.mod._rpc_url(base, {"url": "http://192.168.1.5:9900/"}), base)
+        self.assertEqual(self.mod._rpc_url(base, {"url": "http://lan.example:9900/"}), base)
         self.assertEqual(self.mod._rpc_url("http://other/", {"url": "http://lan/"}), "http://lan/")
 
     def test_no_redirects_and_passthrough(self):

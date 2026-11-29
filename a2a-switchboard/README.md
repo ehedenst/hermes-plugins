@@ -61,12 +61,7 @@ logging as a bootstrap class.
 
 ```bash
 # from any machine with Hermes (native CLI — recommended)
-hermes plugins install bacnh85/hermes-plugins/a2a-switchboard
-
-# or from a clone of this repo
-git clone https://github.com/bacnh85/hermes-plugins
-cd hermes-plugins
-python3 install_plugins.py a2a-switchboard
+hermes plugins install ehedenst/hermes-plugins/a2a-switchboard
 
 # then restart the gateway so the plugin loads and opens channels
 hermes gateway restart
@@ -79,7 +74,7 @@ Manual equivalent (what the native installer does): copy this directory to
 
 ## Configure — two files, strict split
 
-### 1. `~/.hermes/config.yaml` — non-secret wiring
+### 1. `$HERMES_HOME/config.yaml` — non-secret wiring
 
 Edit `plugins.entries.a2a-switchboard.settings` (the installed
 `settings.yaml` documents every field):
@@ -93,11 +88,11 @@ plugins:
       settings:
         gateways:                          # LIST — register with as many boards as you like
           - name: fleet                    # alias (referenced by the .env token map)
-            url: http://172.30.55.22:9920
-            public_url: http://172.30.60.66:9900   # optional per-board override
+            url: http://board.lan:9920
+            public_url: http://hermes.lan:9900   # optional per-board override
           - name: dev
-            url: http://127.0.0.1:9920
-            public_url: http://127.0.0.1:9900
+            url: http://localhost:9920
+            public_url: http://localhost:9900
         peer_name: hermes-macbook-m1       # your name on every board [a-zA-Z0-9._-]
         public_url: ""                     # global fallback (see below)
         heartbeat_sec: 60                  # PATCH heartbeat interval (min 60)
@@ -120,11 +115,11 @@ down). Rules of thumb:
 - Remote board that CAN reach this host on the LAN → set
   `gateways[].public_url` to this host's LAN address
   (`http://<lan-ip>:9900`).
-- Board running on this same host → `http://127.0.0.1:9900`.
+- Board running on this same host → `http://localhost:9900`.
 - A wrong value here is worse than empty: the board would pin an address it
   can never reach. When in doubt, leave it empty.
 
-### 2. `~/.hermes/.env` — ALL secrets (never in config.yaml)
+### 2. `$HERMES_HOME/.env` — ALL secrets (never in config.yaml)
 
 ```bash
 # Board tokens — one entry per gateway alias, semicolon-separated.
@@ -152,7 +147,7 @@ If your A2A server uses per-peer tokens, add the upstream token under a
 stable name so boards can call you:
 
 ```bash
-# in ~/.hermes/.env of THIS agent
+# in $HERMES_HOME/.env of THIS agent
 A2A_PEER_TOKENS=existing...,a2a-switchboard:w10YUE...
 ```
 
@@ -170,7 +165,7 @@ hermes gateway restart
 
    ```
    a2a-switchboard[fleet]: registered as 'hermes-macbook-m1' (state=accepted, caller_token minted)
-   a2a-switchboard[hermes-macbook-m1]: reverse channel → http://172.30.55.22:9920 (local :9900)
+   a2a-switchboard[hermes-macbook-m1]: reverse channel → http://board.lan:9920 (local :9900)
    a2a-switchboard[hermes-macbook-m1]: channel connected (HTTP 200)
    a2a-switchboard[hermes-macbook-m1]: hello, chan_secret=4b81…
    ```
@@ -186,7 +181,7 @@ hermes gateway restart
 
    ```bash
    curl -s -H "Authorization: Bearer <your-token-for-the-board>" \
-     http://172.30.55.22:9920/.well-known/agent.json | python3 -m json.tool | grep -A4 hermes-macbook
+     http://board.lan:9920/.well-known/agent.json | python3 -m json.tool | grep -A4 hermes-macbook
    # "healthy": true  (a live channel IS the health signal)
    ```
 
@@ -195,7 +190,7 @@ hermes gateway restart
 
    ```bash
    CT=$(python3 -c "import json;print(json.load(open('$HOME/.hermes/a2a-switchboard/caller_tokens.json'))['fleet'])")
-   curl -s -m 120 -X POST http://172.30.55.22:9920/peer/hermes-macbook-m1/ \
+   curl -s -m 120 -X POST http://board.lan:9920/peer/hermes-macbook-m1/ \
      -H "Authorization: Bearer $CT" -H "Content-Type: application/json" \
      -d '{"jsonrpc":"2.0","id":"t1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"Reply with exactly one word: PONG"}]}}}'
    # → TASK_STATE_COMPLETED ... "PONG"
@@ -275,7 +270,7 @@ run `register` from a gateway chat; a CLI session says so instead.
 | `PATCH → 403` | Your peer was revoked on that board — the board is halted until an admin restores you; then `/switchboard register`. |
 | Directory shows you but `healthy: false` | You are direct-registered (no channel) and the board cannot reach `public_url`. Fix or empty `public_url` so the reverse channel is authoritative. |
 | Board UI shows "Reverse channel: direct" | No live channel at that moment (channel down, or the start thread died on an unreachable board — fixed: failures are contained and the heartbeat revives dead channels). Check the gateway log for `channel connected`. |
-| Channel connects but requests hang | Is the local A2A server up (`curl http://127.0.0.1:9900/health`)? Does its token list accept `A2A_SWITCHBOARD_UPSTREAM_TOKEN`? |
+| Channel connects but requests hang | Is the local A2A server up (`curl http://localhost:9900/health`)? Does its token list accept `A2A_SWITCHBOARD_UPSTREAM_TOKEN`? |
 | Everything worked until `hermes update` | It cannot be the plugin — updates never touch user plugins. Check whether an OLD core patch resurfaced (double registration); remove it. |
 | Log: `no token (add name=<alias>:token=…)` | Alias mismatch: `gateways[].name` must match `name=<alias>` in `A2A_SWITCHBOARD_TOKENS` exactly. |
 
@@ -289,7 +284,7 @@ run `register` from a gateway chat; a CLI session says so instead.
 | `switchboard_client.py` | `GatewayClient`: POST/PATCH/DELETE ladder, caller-token store (0600, atomic) |
 | `channel_client.py` | `ChannelClient`: SSE (`read1()` — plain `read(n)` starves chunked SSE), `chan_secret` binding, local forward with upstream token, reconnect backoff |
 | `settings.yaml` | Documented template of the config.yaml settings block |
-| `.env.example` | Secret template for `~/.hermes/.env` |
+| `.env.example` | Secret template for `$HERMES_HOME/.env` |
 
 Design constraints honored: pure stdlib (urllib/threading only) · secrets
 only in `.env` · no core patches (public `register(ctx)` surface) ·

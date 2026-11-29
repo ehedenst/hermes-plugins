@@ -106,6 +106,7 @@ class GatewayClient:
         upstream_token: str = "",
         public_url: str = "",
         card: Optional[dict] = None,
+        local_port: int = 9900,
     ) -> None:
         self.board_name = board_name
         self.url = url.rstrip("/")
@@ -114,6 +115,7 @@ class GatewayClient:
         self.upstream_token = (upstream_token or "").strip()
         self.public_url = (public_url or "").strip()
         self.card = card
+        self.local_port = local_port
         # POST-only for the process lifetime once a pre-PATCH board answers 405
         self._post_only = False
         self._last_beat = 0.0
@@ -219,7 +221,7 @@ class GatewayClient:
             return False
         body: dict[str, Any] = {
             "name": self.peer_name,
-            "url": self.public_url or f"http://127.0.0.1:9900/",
+            "url": self.public_url or f"http://127.0.0.1:{self.local_port}/",
         }
         # A loopback fallback only makes sense for a board on this host;
         # remote boards would probe an address they can never reach.

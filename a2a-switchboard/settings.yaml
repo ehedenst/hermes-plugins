@@ -1,9 +1,9 @@
 # a2a-switchboard plugin settings
 #
-# Config lives in ~/.hermes/config.yaml under
+# Config lives in $HERMES_HOME/config.yaml under
 #   plugins.entries.a2a-switchboard.settings
 # Secrets (gateway/registration tokens and your upstream_token) live in
-# ~/.hermes/.env — NEVER in this file.
+# $HERMES_HOME/.env — NEVER in this file.
 #
 # `gateways` is a LIST — register with as many switchboards as you like.
 # Each entry: the alias must match the `name=<alias>` in
@@ -11,9 +11,9 @@
 
 gateways:
   - name: fleet            # alias — must match the name= in A2A_SWITCHBOARD_TOKENS
-    url: http://172.30.55.22:9920
+    url: http://board.lan:9920
   - name: dev              # second board example (local dev copy)
-    url: http://127.0.0.1:9920
+    url: http://localhost:9920
 
 # How this agent presents itself to each board (also sent on heartbeats).
 # peer_name must be unique per board; [a-zA-Z0-9._-], 1-64 chars.

@@ -58,11 +58,11 @@ class ChannelClient:
     Usage::
 
         client = ChannelClient(
-            board_url="http://172.30.55.22:9920",
+            board_url="http://board.lan:9920",
             peer_name="hermes-macbook-m1",
             token="agw_...",
             local_port=9900,
-            local_auth_token="upstream-token-our-server-accepts",
+            local_auth_token=upstream_token,  # a token our A2A server accepts
         )
         client.start()
         ...
