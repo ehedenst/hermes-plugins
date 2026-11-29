@@ -43,17 +43,21 @@ validation, alongside the existing `gw_peers` tests.
 
 ## Phase 2 — health and status features (done)
 
+Also fixed: a fresh gateway skipped registration with `gateway_only: true`
+(TODO.md B14).
+
 | Feature | Details |
 |---------|---------|
 | Health in the directory | Read `healthy` from `/.well-known/agent.json`; show it in `/switchboard`; optional `hide_unhealthy: true` to drop unhealthy peers from `gw/*` |
 | Channel status | Per board in `/switchboard`: connected since, last ping, requests served/failed, last error |
 | `/switchboard peers` | Each `gw/*` peer with health and capabilities |
 
-## Phase 3 — robustness (TODO.md B7–B13)
+## Phase 3 — robustness (TODO.md B7–B13, B15)
 
 Body cap returns 502, bounded delivery pool, `chan_secret` from `hello`,
 smarter backoff reset, a stoppable heartbeat, fewer retries against
-unreachable boards, and clean-ups.
+unreachable boards, clean-ups, and no duplicate channels after an in-process
+plugin reload.
 
 ## Backlog — feature ideas
 

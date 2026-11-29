@@ -1,9 +1,9 @@
 # TODO — known bugs
 
-Found in the code review of 2026-11-29. Numbers match PLAN.md. Tick an item
-when its fix and its test are committed.
+Found in the code review of 2026-11-29. Phases and numbers match PLAN.md.
+Tick an item when its fix and its test are committed.
 
-## Phase 1 — fix in one commit, each with a test
+## Phase 1 — correctness and security (done)
 
 - [x] **B1. POST /register fails with 422 when `public_url` is empty and the board is remote.**
   `switchboard_client._register_post` deletes `url` from the body, but the
@@ -37,7 +37,16 @@ when its fix and its test are committed.
   `upstream_token` there. Fix: accept only paths that start with a single `/`;
   answer 400 otherwise.
 
-## Phase 1b — smaller items (fix when touching the file)
+## Phase 2 — health and status features (done)
+
+Features, no bugs; see PLAN.md. Fixed along the way:
+
+- [x] **B14.** With `gateway_only: true` a freshly started gateway skipped
+  registration and channels: plugins load before `gateway.run` sets
+  `_HERMES_GATEWAY`. The start thread now waits up to 60s for the gateway to
+  show up (`e6b1b55`).
+
+## Phase 3 — robustness
 
 - [ ] **B7.** Local responses over 4 MiB are cut off silently, which breaks the
   JSON. `HTTPError` bodies have no size cap at all. Fix: return a clean 502
@@ -57,3 +66,10 @@ when its fix and its test are committed.
   - remove the leftover `startled :=` walrus in `_Runtime.start`;
   - move the parsing of `peer_name` and `gateways`, now copied in three
     places, into one helper.
+- [ ] **B15.** Reloading the plugin inside a running gateway (e.g. after
+  `hermes plugins update`) imports a fresh module with a fresh `_runtime`,
+  while the old copy's channel and heartbeat threads keep running, so the
+  board sees two channels for one peer until the gateway restarts. Fix: keep
+  the running runtime in a process-wide registry (e.g. on `sys.modules` or a
+  `threading` global keyed by plugin name) and stop it before the new one
+  starts.
