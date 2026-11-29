@@ -20,6 +20,7 @@ Make a Hermes agent a reliable member of an a2a-switchboard fleet:
   Redirects are refused, off-origin peers ignored, and explicit `a2a_agents`
   entries win.
 - `/switchboard`, `/switchboard refresh`, `/switchboard register`.
+- Card skills as A2A skill objects (id, name, description, category tag).
 - Registration halts on 403/409; `/switchboard register` clears the halt.
 - `tools.override` declared in `plugin.yaml`; the plugin passes Hermes'
   install scan as SAFE.
@@ -60,7 +61,6 @@ unreachable boards, and clean-ups.
 |------|-------|--------|
 | Per-board `expose_peers: false` and a `peers_allow` list | Control which peers reach the a2a tools | S |
 | `/switchboard deregister [board]` | Leave a board cleanly | S |
-| A2A skill objects with descriptions in the card | Better capability routing in `a2a_orchestrate` | S |
 | Reload settings without a gateway restart | Convenience | M |
 | Board health check on startup with a clear `/switchboard` hint | Faster setup debugging | S |
 | Opt-in metrics hook (request counts and latency per peer) | Fleet observability | M |

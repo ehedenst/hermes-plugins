@@ -85,8 +85,21 @@ class AgentCardTest(unittest.TestCase):  # B2, B3
 
     def test_card_lists_skills_not_categories(self):
         card = pkg._agent_card("p1")
-        self.assertEqual(card["skills"], ["docker-ops", "poem"])
+        self.assertEqual(card["skills"], [
+            {"id": "docker-ops", "name": "docker-ops", "description": "x", "tags": ["devops"]},
+            {"id": "poem", "name": "poem", "description": "", "tags": ["creative"]},
+        ])
         self.assertEqual(card["name"], "p1")
+
+    def test_skill_description_quoted_folded_and_clipped(self):
+        self._skill("misc/quoted", '---\nname: quoted\ndescription: "Read Reddit: subs."\n---\n')
+        self._skill("misc/folded", "---\nname: folded\ndescription: >\n  line one\n  line two\n---\n")
+        self._skill("misc/long", "---\nname: long\ndescription: " + "word " * 200 + "\n---\n")
+        skills = {s["id"]: s for s in pkg._agent_card("p1")["skills"]}
+        self.assertEqual(skills["quoted"]["description"], "Read Reddit: subs.")
+        self.assertEqual(skills["folded"]["description"], "line one line two")
+        self.assertLessEqual(len(skills["long"]["description"]), pkg._SKILL_DESC_LIMIT)
+        self.assertTrue(skills["long"]["description"].endswith("..."))
 
     def test_card_rebuilt_every_beat(self):
         sc.store_caller_token("b3", "http://board.lan:9920", "p1", "ct_b3")
@@ -98,8 +111,8 @@ class AgentCardTest(unittest.TestCase):  # B2, B3
         self._skill("devops/new-skill", "---\nname: new-skill\n---")
         self.assertTrue(c.register(force=True))
         self.assertEqual([m for m, _ in bodies], ["PATCH", "PATCH"])
-        self.assertNotIn("new-skill", bodies[0][1]["card"]["skills"])
-        self.assertIn("new-skill", bodies[1][1]["card"]["skills"])
+        self.assertNotIn("new-skill", [s["id"] for s in bodies[0][1]["card"]["skills"]])
+        self.assertIn("new-skill", [s["id"] for s in bodies[1][1]["card"]["skills"]])
 
     def test_broken_card_does_not_stop_heartbeat(self):
         def boom():

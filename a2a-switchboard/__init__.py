@@ -310,43 +310,87 @@ class _Runtime:
 _runtime = _Runtime()
 
 
-def _skill_name(skill_md: Any) -> str:
-    """Frontmatter `name:` of a SKILL.md, else its folder name."""
+_SKILL_DESC_LIMIT = 300  # chars per skill in the card; full text stays in SKILL.md
+_BLOCK_SCALARS = (">", "|", ">-", "|-", ">+", "|+")
+
+
+def _frontmatter(text: str) -> dict[str, Any]:
+    """SKILL.md frontmatter via Hermes' own parser; a minimal key: value fallback otherwise."""
     try:
-        head = skill_md.read_text(encoding="utf-8", errors="replace")[:4096]
+        from agent.skill_utils import parse_frontmatter
+        fm = parse_frontmatter(text)[0] or {}
+        # Without PyYAML Hermes splits lines too and leaves block scalars as ">".
+        if str(fm.get("description", "")).strip() not in _BLOCK_SCALARS:
+            return fm
+    except Exception:
+        pass
+    lines = text.splitlines()
+    out: dict[str, Any] = {}
+    if not lines or lines[0].strip() != "---":
+        return out
+    key = ""
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if line[:1].isspace():  # continuation of a `key: >` / `key: |` block scalar
+            if key:
+                out[key] = f"{out[key]} {line.strip()}".strip()
+            continue
+        k, sep, value = line.partition(":")
+        key = ""
+        if not sep:
+            continue
+        value = value.strip()
+        if value in _BLOCK_SCALARS:
+            key, out[k.strip()] = k.strip(), ""
+        elif value:
+            out[k.strip()] = value
+    return out
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 3].rsplit(" ", 1)[0] + "..."
+
+
+def _skill_entry(skill_md: Any, skills_dir: Any) -> dict[str, Any]:
+    """A2A AgentSkill for one SKILL.md: id/name from frontmatter `name:` (else the folder),
+    description from `description:`, and the category folder as a tag."""
+    try:
+        fm = _frontmatter(skill_md.read_text(encoding="utf-8", errors="replace")[:16384])
     except OSError:
-        head = ""
-    lines = head.splitlines()
-    if lines and lines[0].strip() == "---":
-        for line in lines[1:]:
-            if line.strip() == "---":
-                break
-            key, _, value = line.partition(":")
-            if key.strip() == "name" and value.strip():
-                return value.strip().strip("\"'")
-    return skill_md.parent.name
+        fm = {}
+    name = str(fm.get("name") or "").strip().strip("\"'") or skill_md.parent.name
+    desc = str(fm.get("description") or "").strip().strip("\"'")
+    entry: dict[str, Any] = {"id": name, "name": name, "description": _clip(desc, _SKILL_DESC_LIMIT)}
+    parts = skill_md.relative_to(skills_dir).parts
+    if len(parts) > 2:  # <category>/<skill>/SKILL.md
+        entry["tags"] = [parts[0]]
+    return entry
 
 
 def _agent_card(peer_name: str) -> Optional[dict]:
-    """Capability card for the board directory: one entry per installed Hermes skill
-    (skills/<category>/<skill>/SKILL.md), so the directory reflects what this agent offers."""
+    """Capability card for the board directory: one A2A skill (id, name, description, tags)
+    per installed Hermes skill (skills/<category>/<skill>/SKILL.md)."""
     import pathlib
 
     skills_dir = pathlib.Path(
         os.environ.get("HERMES_HOME") or str(pathlib.Path.home() / ".hermes")
     ) / "skills"
+    by_id: dict[str, dict[str, Any]] = {}
     try:
-        skills = sorted({
-            _skill_name(md) for md in skills_dir.rglob("SKILL.md")
-            if not any(part.startswith((".", "_")) for part in md.relative_to(skills_dir).parts)
-        })
+        for md in sorted(skills_dir.rglob("SKILL.md")):
+            if any(part.startswith((".", "_")) for part in md.relative_to(skills_dir).parts):
+                continue
+            entry = _skill_entry(md, skills_dir)
+            by_id.setdefault(entry["id"], entry)  # same name twice: first path wins
     except OSError:
-        skills = []
+        pass
     return {
         "name": peer_name,
         "description": "Hermes Agent (a2a-switchboard plugin)",
         "capabilities": {"streaming": False, "pushNotifications": False},
-        "skills": skills,
+        "skills": [by_id[k] for k in sorted(by_id)],
     }
 
 
