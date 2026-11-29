@@ -64,7 +64,7 @@ class ChannelClient:
 
         client = ChannelClient(
             board_url="http://board.lan:9920",
-            peer_name="hermes-macbook-m1",
+            peer_name="macbook",
             token="agw_...",
             local_port=9900,
             local_auth_token=upstream_token,  # a token our A2A server accepts

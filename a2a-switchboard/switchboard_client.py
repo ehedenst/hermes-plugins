@@ -30,7 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
-from hermes_cli.urllib_security import open_credentialed_url, url_origin
+from hermes_cli.urllib_security import NoRedirectHandler, open_credentialed_url, url_origin
 
 try:
     import fcntl
@@ -40,6 +40,9 @@ except ImportError:  # Windows: thread lock only
 logger = logging.getLogger(__name__)
 
 REGISTER_TIMEOUT = 15
+CHECK_TIMEOUT = 5
+_check_opener = urllib.request.build_opener(NoRedirectHandler)
+DEREGISTERED = "deregistered — /switchboard register rejoins"  # GatewayClient.halted after /switchboard deregister
 HEARTBEAT_MIN_INTERVAL = 60.0  # s, matches board politeness (rate limit 20/min/IP)
 
 # Per-board caller-token store (mode 0600, under HERMES_HOME)
@@ -178,6 +181,8 @@ class GatewayClient:
         self._last_beat = 0.0
         self._registered = False
         self._unreachable = False  # log an outage once, not every beat
+        self.board_info = ""  # what check() found at the board URL
+        self.problem = ""  # actionable hint after the last failed or pending registration
         # Non-empty after 403 (revoked) / 409 (name owned by another identity): heartbeats
         # stop until a forced register (/switchboard register) clears it.
         self.halted = ""
@@ -239,6 +244,35 @@ class GatewayClient:
             return code, {"detail": text[:300]}
         return code, data if isinstance(data, dict) else {}
 
+    # ── board check ──────────────────────────────────────────────────────
+
+    def check(self) -> bool:
+        """Is an a2a-switchboard answering at self.url? Unauthenticated GET of its card
+        (no token is sent, redirects are refused). Sets board_info; True when it is."""
+        req = urllib.request.Request(self.url + "/.well-known/agent.json",  # noqa: S310  # nosec B310
+                                     headers={"Accept": "application/json"})
+        ok = False
+        try:
+            with _check_opener.open(req, timeout=CHECK_TIMEOUT) as resp:
+                card = json.loads(resp.read(65536).decode("utf-8"))
+            name = str(card.get("name") or "") if isinstance(card, dict) else ""
+            if name == "a2a-switchboard":
+                ok = True
+                self.board_info = f"a2a-switchboard {card.get('version') or '(unknown version)'}"
+            else:
+                self.board_info = (f"answers at {self.url} but is not an a2a-switchboard "
+                                   f"(card name {name!r}) — check gateways[].url")
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            self.board_info = (f"HTTP {exc.code} from {self.url}/.well-known/agent.json — "
+                               "is this an a2a-switchboard? check gateways[].url")
+        except (OSError, ValueError) as exc:
+            reason = getattr(exc, "reason", None) or exc
+            self.board_info = f"unreachable at {self.url}: {reason} — check gateways[].url and the network"
+        log = logger.info if ok else logger.warning
+        log("a2a-switchboard[%s]: board check: %s", self.board_name, self.board_info)
+        return ok
+
     # ── registration ladder ──────────────────────────────────────────────
 
     def register(self, *, force: bool = False) -> bool:
@@ -269,6 +303,7 @@ class GatewayClient:
                 if code == 200:
                     self._registered = True
                     self._note_reachable()
+                    self._note_state(body.get("state"))
                     return True
                 if code == 0:
                     # Board unreachable: a POST would fail the same way. Try again next beat.
@@ -282,6 +317,14 @@ class GatewayClient:
                 elif code in (403, 409):
                     # revoked / another identity owns the name — do NOT retry
                     self._halt("PATCH", code, body)
+                    return False
+                else:
+                    # 413/422/429/5xx: the entry is fine, the update isn't — re-minting
+                    # over it via POST would not help. Report and retry next beat.
+                    self._note_reachable()
+                    self.problem = _hint(code, body, self)
+                    logger.warning("a2a-switchboard[%s]: PATCH /register → %s %s",
+                                   self.board_name, code, body)
                     return False
 
         return self._register_post()
@@ -328,6 +371,7 @@ class GatewayClient:
             self._halt("POST", code, resp)
             return False
         if code not in (200, 201):
+            self.problem = _hint(code, resp, self)
             logger.warning(
                 "a2a-switchboard[%s]: POST /register → %s %s",
                 self.board_name, code, resp,
@@ -346,11 +390,20 @@ class GatewayClient:
             resp.get("state"),
             ", caller_token minted" if minted else "",
         )
+        self._note_state(resp.get("state"))
         return resp.get("state") in ("accepted", "updated", "registered")
+
+    def _note_state(self, state: Any) -> None:
+        if state == "pending":
+            self.problem = (f"pending: an admin must accept {self.peer_name!r} on the board "
+                            "(registered with a gateway-class token)")
+        else:
+            self.problem = ""
 
     def _note_unreachable(self, method: str) -> None:
         level = logging.DEBUG if self._unreachable else logging.WARNING
         self._unreachable = True
+        self.problem = f"board unreachable at {self.url} — check gateways[].url and the network"
         logger.log(level, "a2a-switchboard[%s]: board unreachable (%s /register); retrying every beat",
                    self.board_name, method)
 
@@ -362,13 +415,44 @@ class GatewayClient:
     def _halt(self, method: str, code: int, body: dict | None) -> None:
         detail = (body or {}).get("status") or (body or {}).get("detail") or "denied"
         self.halted = f"{method} /register → {code} ({detail})"
+        self.problem = _hint(code, body, self)
         self._registered = False
         logger.error("a2a-switchboard[%s]: %s; NOT re-registering until /switchboard register",
                      self.board_name, self.halted)
 
-    def deregister(self) -> None:
+    def deregister(self) -> str:
+        """DELETE /register, then stop heartbeating until a forced register. Returns a
+        one-line outcome; the caller token is kept when the board could not be reached."""
         bearer = self.caller_token() or self.token
-        if bearer:
-            self._request("DELETE", f"/register?name={urllib.parse.quote(self.peer_name, safe='')}", None, bearer)
+        code, body = (self._request("DELETE", f"/register?name={urllib.parse.quote(self.peer_name, safe='')}",
+                                    None, bearer) if bearer else (401, {}))
+        if code == 0:
+            return f"board unreachable at {self.url}; still registered"
+        if code not in (200, 404):
+            detail = body.get("detail") or body.get("status") or ""
+            return f"DELETE /register → {code} {detail}".rstrip()
         self._clear_caller()
         self._registered = False
+        self.halted = DEREGISTERED
+        self.problem = ""
+        return "deregistered" if code == 200 else "not registered on the board (nothing to remove)"
+
+
+def _hint(code: int, body: Optional[dict], client: GatewayClient) -> str:
+    """What to do about a failed /register, in one line for /switchboard."""
+    detail = str((body or {}).get("detail") or (body or {}).get("status") or "").strip()
+    alias, peer = client.board_name, client.peer_name
+    if code == 401:
+        return f"token rejected (401): update name={alias} in A2A_SWITCHBOARD_TOKENS and restart"
+    if code == 403:
+        return f"revoked on the board (403): ask an admin to restore {peer!r}, then /switchboard register"
+    if code == 409:
+        return (f"name {peer!r} belongs to another identity (409): ask an admin to delete it "
+                "or change peer_name, then /switchboard register")
+    if code == 413:
+        return "agent card too large for the board (413)"
+    if code == 422:
+        return f"board rejected the registration (422): {detail or 'invalid name/url'}"
+    if code == 429:
+        return "rate limited by the board (429); retrying next beat"
+    return f"/register → {code}" + (f": {detail}" if detail else "")

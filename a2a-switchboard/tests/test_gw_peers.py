@@ -171,7 +171,8 @@ class RuntimeTest(unittest.TestCase):
         client._request = lambda *a: (200, {"state": "accepted"})
         self.assertEqual(rt.register_now(), ["rt: registered, reverse channel on"])
         self.assertIn("registered · channel on", rt.status_lines()[0])
-        self.assertEqual(rt.status_lines()[1], "    channel: connected since now")
+        self.assertIn("    board: unreachable at http://127.0.0.1:1", rt.status_lines()[1])  # check() ran
+        self.assertEqual(rt.status_lines()[2], "    channel: connected since now")
         old = rt._channels["rt"]
         switchboard_client.store_caller_token("rt", "http://127.0.0.1:1", "me", "ct_new")  # re-registration minted a new token
         rt.register_now()

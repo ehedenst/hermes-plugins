@@ -12,12 +12,14 @@
 gateways:
   - name: fleet            # alias — must match the name= in A2A_SWITCHBOARD_TOKENS
     url: http://board.lan:9920
+    # peers_allow: [vscode-*, gateway]   # optional globs: only these directory peers become gw/*
   - name: dev              # second board example (local dev copy)
     url: http://localhost:9920
+    # expose_peers: false              # optional: register here, but list none of its peers as gw/*
 
 # How this agent presents itself to each board (also sent on heartbeats).
 # peer_name must be unique per board; [a-zA-Z0-9._-], 1-64 chars.
-peer_name: hermes-macbook-m1
+peer_name: macbook
 
 # URL the switchboard would use to reach this agent directly. Leave empty
 # when this host is firewalled/NAT'd — the reverse channel makes it moot.

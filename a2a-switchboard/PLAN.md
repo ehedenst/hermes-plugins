@@ -59,14 +59,19 @@ smarter backoff reset, a stoppable heartbeat, fewer retries against
 unreachable boards, clean-ups, and no duplicate channels after an in-process
 plugin reload.
 
+## Phase 4 — small features (done)
+
+| Feature | Details |
+|---------|---------|
+| Per-board peer filters | `gateways[].peers_allow` (globs) and `gateways[].expose_peers: false` |
+| `/switchboard deregister [board]` | `DELETE /register`, channel closed, heartbeats stop until `/switchboard register` or a restart |
+| Board check and hints | Startup GET of the board's card (no token) names a wrong URL or a non-switchboard; failed or pending registrations leave a `hint:` in `/switchboard`; a PATCH 413/422/429/5xx no longer falls back to re-minting via POST |
+
 ## Backlog — feature ideas
 
 | Idea | Value | Effort |
 |------|-------|--------|
-| Per-board `expose_peers: false` and a `peers_allow` list | Control which peers reach the a2a tools | S |
-| `/switchboard deregister [board]` | Leave a board cleanly | S |
 | Reload settings without a gateway restart | Convenience | M |
-| Board health check on startup with a clear `/switchboard` hint | Faster setup debugging | S |
 | Opt-in metrics hook (request counts and latency per peer) | Fleet observability | M |
 
 ## Non-goals

@@ -34,7 +34,8 @@ a2a-switchboard/
 ├── settings.yaml         # documented default settings
 ├── .env.example          # secret template (tokens live in $HERMES_HOME/.env)
 ├── tests/                # test_gw_peers.py (gw/* + halt), test_phase1.py (B1–B6),
-│                         #   test_status.py (health + status), test_phase3.py (B7–B15)
+│                         #   test_status.py (health + status), test_phase3.py (B7–B15),
+│                         #   test_backlog.py (filters, board check, deregister)
 ├── README.md · PLAN.md · TODO.md · this file
 ```
 

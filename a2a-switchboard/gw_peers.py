@@ -17,6 +17,7 @@ Directory entries whose URL is not on the switchboard origin are ignored.
 from __future__ import annotations
 
 import json
+import fnmatch
 import logging
 import re
 import sys
@@ -51,10 +52,14 @@ def _skill_names(skills: Any) -> list[str]:
 
 
 class GwPeers:
-    def __init__(self, boards: list[tuple[str, str]], self_name: str, hide_unhealthy: bool = False) -> None:
-        # config order = precedence; http(s) only, so a2a traffic can never be sent to file:/custom schemes
-        self._boards = [(alias, url.rstrip("/")) for alias, url in boards
-                        if urllib.parse.urlparse(url).scheme in ("http", "https")]
+    def __init__(self, boards: list[tuple], self_name: str, hide_unhealthy: bool = False) -> None:
+        """boards: (alias, url) or (alias, url, {"allow": [glob, ...]}) in config order (= precedence).
+        An empty or missing allow list exposes every directory peer."""
+        # http(s) only, so a2a traffic can never be sent to file:/custom schemes
+        self._boards = [(b[0], b[1].rstrip("/")) for b in boards
+                        if urllib.parse.urlparse(b[1]).scheme in ("http", "https")]
+        self._allow = {b[0]: [str(g) for g in (b[2].get("allow") or [])]
+                       for b in boards if len(b) > 2 and isinstance(b[2], dict)}
         self._self = self_name
         self._hide_unhealthy = hide_unhealthy
         self._lock = threading.Lock()
@@ -66,7 +71,7 @@ class GwPeers:
     def on_board(self, url: str) -> bool:
         return any(url.startswith(board + "/peer/") for _, board in self._boards)
 
-    def _fetch(self, board: str, token: str) -> tuple[dict[str, dict], dict[str, dict]]:
+    def _fetch(self, board: str, token: str, allow: list[str]) -> tuple[dict[str, dict], dict[str, dict]]:
         # board is http(s)-only (filtered in __init__); parse errors are caught in peers()
         req = urllib.request.Request(board + "/.well-known/agent.json",  # noqa: S310  # nosec B310
                                      headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
@@ -83,6 +88,8 @@ class GwPeers:
             # "." / ".." pass the charset but would escape /peer/ — refuse them.
             if not _NAME.match(name) or not name.strip(".") or name == self._self or not rel:
                 continue
+            if allow and not any(fnmatch.fnmatchcase(name, g) for g in allow):
+                continue  # peers_allow: only the listed peers reach the a2a tools
             try:
                 same_origin = url_origin(urllib.parse.urljoin(board + "/", rel)) == origin
             except ValueError:
@@ -109,7 +116,7 @@ class GwPeers:
                         continue
                     try:
                         old = self._by_board.get(alias, {})
-                        self._by_board[alias], meta = self._fetch(board, token)
+                        self._by_board[alias], meta = self._fetch(board, token, self._allow.get(alias, []))
                         for name in old.keys() - self._by_board[alias].keys():
                             self._meta.pop(name, None)
                         self._meta.update(meta)

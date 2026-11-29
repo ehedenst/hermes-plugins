@@ -90,10 +90,12 @@ plugins:
           - name: fleet                    # alias (referenced by the .env token map)
             url: http://board.lan:9920
             public_url: http://hermes.lan:9900   # optional per-board override
+            peers_allow: [vscode-*, gateway]   # optional: only these directory peers become gw/* (globs)
           - name: dev
             url: http://localhost:9920
             public_url: http://localhost:9900
-        peer_name: hermes-macbook-m1       # your name on every board [a-zA-Z0-9._-]
+            expose_peers: false                # optional: register here, but list none of its peers
+        peer_name: macbook                 # your name on every board [a-zA-Z0-9._-]
         public_url: ""                     # global fallback (see below)
         heartbeat_sec: 60                  # PATCH heartbeat interval (min 60)
         gateway_only: true                 # channels only in gateway/web processes
@@ -166,10 +168,10 @@ hermes gateway restart
 1. **Gateway log** (`~/.hermes/logs/gateway.log`) — expect:
 
    ```
-   a2a-switchboard[fleet]: registered as 'hermes-macbook-m1' (state=accepted, caller_token minted)
-   a2a-switchboard[hermes-macbook-m1]: reverse channel → http://board.lan:9920 (local :9900)
-   a2a-switchboard[hermes-macbook-m1]: channel connected (HTTP 200)
-   a2a-switchboard[hermes-macbook-m1]: hello, chan_secret=4b81…
+   a2a-switchboard[fleet]: registered as 'macbook' (state=accepted, caller_token minted)
+   a2a-switchboard[macbook]: reverse channel → http://board.lan:9920 (local :9900)
+   a2a-switchboard[macbook]: channel connected (HTTP 200)
+   a2a-switchboard[macbook]: hello, chan_secret=4b81…
    ```
 
 2. **Sockets** — the gateway holds one SSE per board:
@@ -183,7 +185,7 @@ hermes gateway restart
 
    ```bash
    curl -s -H "Authorization: Bearer <your-token-for-the-board>" \
-     http://board.lan:9920/.well-known/agent.json | python3 -m json.tool | grep -A4 hermes-macbook
+     http://board.lan:9920/.well-known/agent.json | python3 -m json.tool | grep -A4 macbook
    # "healthy": true  (a live channel IS the health signal)
    ```
 
@@ -192,14 +194,14 @@ hermes gateway restart
 
    ```bash
    CT=$(python3 -c "import json;d=json.load(open('$HOME/.hermes/a2a-switchboard/caller_tokens.json'));print(next(v for k,v in d.items() if k.startswith('fleet ')))")
-   curl -s -m 120 -X POST http://board.lan:9920/peer/hermes-macbook-m1/ \
+   curl -s -m 120 -X POST http://board.lan:9920/peer/macbook/ \
      -H "Authorization: Bearer $CT" -H "Content-Type: application/json" \
      -d '{"jsonrpc":"2.0","id":"t1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"Reply with exactly one word: PONG"}]}}}'
    # → TASK_STATE_COMPLETED ... "PONG"
    ```
 
 5. **Board routing log** (operator-side, `data/routing.jsonl`) — your calls
-   show `src: hermes-macbook-m1`, not a bootstrap class.
+   show `src: macbook`, not a bootstrap class.
 
 6. **gw/\* peers** — in a chat, `a2a_list` shows every accepted directory
    peer as `gw/<board-host>-<board-port>/<name>` (yourself excluded), e.g.
@@ -222,7 +224,10 @@ functions in Hermes' a2a tools module (`gw_peers.py`):
 
 Directory entries whose URL is off the board origin are ignored, as are
 boards without a stored caller token. The board host and port in the name
-keep same-named peers on different boards apart. The a2a tools still only appear when Hermes' own gate
+keep same-named peers on different boards apart. Per board, `peers_allow`
+(glob list) limits which directory peers appear and `expose_peers: false`
+hides the board's directory entirely; registration and the reverse channel are
+unaffected. The a2a tools still only appear when Hermes' own gate
 is met (`a2a_agents`, `A2A_PORT`, or `platforms.a2a.enabled`). Needs
 `plugins.isolation: in_process` (the default).
 
@@ -259,13 +264,14 @@ Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s 
 
 | Command | Does |
 |---|---|
-| `/switchboard` | Status: per board registered / not registered / UNREACHABLE / HALTED, reverse channel on/off, caller token stored; per channel: connected since, last ping, requests ok/failed, last error; cached gw/\* peers (unhealthy ones marked) and directory errors |
+| `/switchboard` | Status: per board registered / not registered / UNREACHABLE / HALTED / DEREGISTERED, reverse channel on/off, caller token stored; `board:` what the startup check found at the URL; `hint:` what to do about a failed or pending registration; per channel: connected since, last ping, requests ok/failed, last error; cached gw/\* peers (unhealthy ones marked) and directory errors |
 | `/switchboard refresh` | Refetch the peer directory now (ignores the 60 s cache) |
 | `/switchboard register` | Re-run registration on every board now and reopen channels; clears a halt |
 | `/switchboard peers` | Every gw/\* peer with health, route (channel/direct) and capabilities; refetches when the cache is stale |
+| `/switchboard deregister [board]` | Leave one board (or all): `DELETE /register`, channel closed, heartbeats stop. `/switchboard register` or a gateway restart rejoins; remove the board from `gateways` to leave for good |
 
 Registration state lives in the gateway process, so with `gateway_only: true`
-run `register` from a gateway chat; a CLI session says so instead.
+run `register` / `deregister` from a gateway chat; a CLI session says so instead.
 
 ## Troubleshooting
 

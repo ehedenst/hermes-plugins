@@ -73,3 +73,11 @@ Features, no bugs; see PLAN.md. Fixed along the way:
   the running runtime in a process-wide registry (e.g. on `sys.modules` or a
   `threading` global keyed by plugin name) and stop it before the new one
   starts.
+
+## Phase 4 — small features (done)
+
+Features, see PLAN.md. Fixed along the way:
+
+- [x] **B16.** A PATCH heartbeat answered 413/422/429/5xx fell through to
+  `POST /register`, re-minting with the bootstrap token although the entry
+  was fine. Now it reports a `hint:` and retries on the next beat.

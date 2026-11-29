@@ -187,6 +187,7 @@ class _Runtime:
                 card=lambda: _agent_card(peer_name),  # rebuilt every beat: new skills propagate
                 local_port=local_port,
             )
+            client.check()  # names a wrong URL / non-switchboard up front, in log and /switchboard
             ok = client.register(force=True)
             with self._lock:
                 self._clients.append(client)
@@ -212,7 +213,7 @@ class _Runtime:
         # stored caller token (entry already accepted earlier).
         caller = client.caller_token()
         if not (ok or caller):
-            return f"{alias}: registration failed (pending/rejected?)"
+            return f"{alias}: registration failed — {client.problem or 'see log'}"
         if self._ensure_on is False:
             return f"{alias}: ensure_channel_on=false — direct only, no reverse channel"
         token = caller or client.token
@@ -241,26 +242,52 @@ class _Runtime:
             clients = list(self._clients)
         lines = []
         for client in clients:
+            client.check()
             ok = client.register(force=True)
             note = self._sync_channel(client, ok)
             lines.append(note or f"{client.board_name}: registered, reverse channel on")
         return lines
 
+    def deregister(self, board: str = "") -> list[str]:
+        """/switchboard deregister [board]: leave a board (all when none is named) until
+        /switchboard register or a gateway restart rejoins it."""
+        from .switchboard_client import DEREGISTERED
+
+        with self._lock:
+            clients = [c for c in self._clients if not board or c.board_name == board]
+        lines = []
+        for client in clients:
+            outcome = client.deregister()
+            if client.halted == DEREGISTERED:
+                with self._lock:
+                    chan = self._channels.pop(client.board_name, None)
+                if chan is not None:
+                    chan.stop()
+            lines.append(f"{client.board_name}: {outcome}")
+        return lines
+
     def status_lines(self) -> list[str]:
+        from .switchboard_client import DEREGISTERED
+
         with self._lock:
             clients = list(self._clients)
             channels = dict(self._channels)
         lines = []
         for c in clients:
-            state = (f"HALTED ({c.halted})" if c.halted
+            state = ("DEREGISTERED" if c.halted == DEREGISTERED
+                     else f"HALTED ({c.halted})" if c.halted
                      else "UNREACHABLE" if c._unreachable
                      else "registered" if c._registered else "not registered")
             chan = channels.get(c.board_name)
             chan_state = "on" if chan is not None and chan.is_running else "off"
             ct = "stored" if c.caller_token() else "none"
             lines.append(f"  {c.board_name}  {c.url}  {state} · channel {chan_state} · caller token {ct}")
+            if c.board_info:
+                lines.append(f"    board: {c.board_info}")
             if chan is not None:
                 lines.append(f"    channel: {chan.status_text()}")
+            if c.problem:
+                lines.append(f"    hint: {c.problem}")
         return lines
 
     def _start_heartbeat(self, cfg: dict[str, Any]) -> None:
@@ -445,8 +472,15 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     except Exception as exc:  # older Hermes without NoRedirectHandler etc.
         logger.warning("a2a-switchboard: gw/* peers disabled: %s", exc)
         return None
-    boards = [(str(g["name"]).strip(), str(g["url"]).strip())
-              for g in _gateways(cfg) if isinstance(g, dict) and g.get("name") and g.get("url")]
+    # Per board: expose_peers: false keeps its directory out of gw/*; peers_allow: [glob, ...]
+    # limits which of its peers appear (default: all).
+    boards = []
+    for g in _gateways(cfg):
+        if not (isinstance(g, dict) and g.get("name") and g.get("url")) or g.get("expose_peers") is False:
+            continue
+        allow = g.get("peers_allow") or []
+        boards.append((str(g["name"]).strip(), str(g["url"]).strip(),
+                       {"allow": [allow] if isinstance(allow, str) else list(allow)}))
     gw = GwPeers(boards, _peer_name(cfg), hide_unhealthy=cfg.get("hide_unhealthy") is True)
 
     def _on_pre_tool_call(tool_name: str = "", **_: Any) -> None:
@@ -461,7 +495,7 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     return gw
 
 
-_USAGE = "Usage: /switchboard [refresh|register|peers]"
+_USAGE = "Usage: /switchboard [refresh|register|peers|deregister [board]]"
 
 
 def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
@@ -472,7 +506,8 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
                 else "startup has not run here yet")
 
     def handler(raw_args: str = "") -> str:
-        sub = (raw_args or "").strip().lower()
+        args = (raw_args or "").split()
+        sub = args[0].lower() if args else ""
         if sub == "refresh":
             if gw is None:
                 return "gw/* peers are disabled on this Hermes (see log)."
@@ -489,7 +524,17 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
             lines = _runtime.register_now()
             return "\n".join(["Registration re-run:", *(f"  {ln}" for ln in lines)]
                              if lines else ["No boards yet (startup still running?)."])
-        if sub:
+        if sub == "deregister" and len(args) <= 2:
+            if not _runtime._started:
+                return (f"Registration does not run in this process ({why_idle}). "
+                        "Run /switchboard deregister from a gateway chat.")
+            board = args[1] if len(args) == 2 else ""
+            lines = _runtime.deregister(board)
+            if not lines:
+                return f"No board named {board!r}." if board else "No boards yet (startup still running?)."
+            return "\n".join(["Deregistered:", *(f"  {ln}" for ln in lines),
+                              "Rejoin with /switchboard register (a gateway restart rejoins too)."])
+        if sub or len(args) > 1:
             return _USAGE
         lines = [f"a2a-switchboard: peer {peer_name!r}"]
         if _runtime._started:
@@ -515,8 +560,9 @@ def register(ctx) -> None:
     ctx.register_command("switchboard", _switchboard_command(gw, cfg),
                          description="Switchboard status; refresh = refetch peer directory; "
                                      "register = re-run registration now (clears a halt); "
-                                     "peers = gw/* peers with health",
-                         args_hint="[refresh|register|peers]")
+                                     "peers = gw/* peers with health; "
+                                     "deregister [board] = leave a board",
+                         args_hint="[refresh|register|peers|deregister [board]]")
     # Defer to a worker thread: register() runs inside plugin discovery and
     # must never block process startup on network I/O.
     threading.Thread(
