@@ -366,6 +366,8 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
     """/switchboard: status · refresh: refetch the peer directory · register: re-run
     registration now (clears a 403/409 halt)."""
     peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
+    why_idle = ("gateway_only=true" if cfg.get("gateway_only", True)
+                else "startup has not run here yet")
 
     def handler(raw_args: str = "") -> str:
         sub = (raw_args or "").strip().lower()
@@ -376,7 +378,7 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
             return "\n".join(["Peer directory refreshed.", *gw.status_lines()])
         if sub == "register":
             if not _runtime._started:
-                return ("Registration does not run in this process (gateway_only=true). "
+                return (f"Registration does not run in this process ({why_idle}). "
                         "Run /switchboard register from a gateway chat, or `hermes gateway restart`.")
             lines = _runtime.register_now()
             return "\n".join(["Registration re-run:", *(f"  {ln}" for ln in lines)]
@@ -387,7 +389,7 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
         if _runtime._started:
             lines += ["boards:", *(_runtime.status_lines() or ["  (startup still running)"])]
         else:
-            lines.append("boards: registration not running in this process (gateway_only=true)")
+            lines.append(f"boards: registration not running in this process ({why_idle})")
         if gw is not None:
             lines += gw.status_lines()
         return "\n".join(lines)
