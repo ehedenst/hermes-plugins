@@ -1,0 +1,73 @@
+# a2a-switchboard — project plan
+
+## Goal
+
+Make a Hermes agent a reliable member of an a2a-switchboard fleet:
+
+- **Reachable:** it registers with every configured board and keeps a reverse
+  channel to each one, so it works behind NAT with no inbound port.
+- **Able to reach others:** every accepted directory peer appears as a
+  `gw/<board-host>-<board-port>/<name>` peer in Hermes' built-in a2a tools.
+- **Observable:** `/switchboard` shows what is happening without anyone
+  reading logs.
+
+## Done
+
+- Registration ladder (POST mint → PATCH heartbeat), with caller tokens
+  persisted in a 0600 file.
+- A reverse SSE channel per board, with backoff and self-healing.
+- `gw/*` peers patched into `a2a_list` / `a2a_call` / `a2a_orchestrate`.
+  Redirects are refused, off-origin peers ignored, and explicit `a2a_agents`
+  entries win.
+- `/switchboard`, `/switchboard refresh`, `/switchboard register`.
+- Registration halts on 403/409; `/switchboard register` clears the halt.
+- `tools.override` declared in `plugin.yaml`; the plugin passes Hermes'
+  install scan as SAFE.
+
+## Phase 1 — correctness and security (one commit)
+
+Fix TODO.md B1–B6, each with a unit test:
+
+| # | Area | Summary |
+|---|------|---------|
+| B1 | registration | always send `url`; log the board's plain-text errors |
+| B2 | card | advertise skills, not categories |
+| B3 | card | refresh the card on each heartbeat; name it `peer_name` |
+| B4 | token store | key by alias + board origin + peer name |
+| B5 | token store | 0600 from creation, unique temp file, locked |
+| B6 | channel | reject envelope paths that could change the host |
+
+New tests cover the registration ladder, the token store and envelope path
+validation, alongside the existing `gw_peers` tests.
+
+## Phase 2 — health and status features
+
+| Feature | Details |
+|---------|---------|
+| Health in the directory | Read `healthy` from `/.well-known/agent.json`; show it in `/switchboard`; optional `hide_unhealthy: true` to drop unhealthy peers from `gw/*` |
+| Channel status | Per board in `/switchboard`: connected since, last ping, requests served/failed, last error |
+| `/switchboard peers` | Each `gw/*` peer with health and capabilities |
+
+## Phase 3 — robustness (TODO.md B7–B13)
+
+Body cap returns 502, bounded delivery pool, `chan_secret` from `hello`,
+smarter backoff reset, a stoppable heartbeat, fewer retries against
+unreachable boards, and clean-ups.
+
+## Backlog — feature ideas
+
+| Idea | Value | Effort |
+|------|-------|--------|
+| Per-board `expose_peers: false` and a `peers_allow` list | Control which peers reach the a2a tools | S |
+| `/switchboard deregister [board]` | Leave a board cleanly | S |
+| A2A skill objects with descriptions in the card | Better capability routing in `a2a_orchestrate` | S |
+| Reload settings without a gateway restart | Convenience | M |
+| Board health check on startup with a clear `/switchboard` hint | Faster setup debugging | S |
+| Opt-in metrics hook (request counts and latency per peer) | Fleet observability | M |
+
+## Non-goals
+
+- No changes to Hermes core: integration goes only through the plugin API and
+  the declared `tools.override`.
+- No third-party dependencies (stdlib plus `hermes_cli` helpers).
+- No secrets in `config.yaml` or the repo.
