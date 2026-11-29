@@ -1,4 +1,4 @@
-"""Expose switchboard directory peers as ``gw/<name>`` in Hermes' built-in a2a toolset.
+"""Expose switchboard directory peers as ``gw/<host>-<port>/<name>`` in Hermes' built-in a2a toolset.
 
 Swaps functions in the loaded a2a tools module (``plugins/platforms/a2a/tools.py``):
 
@@ -69,6 +69,7 @@ class GwPeers:
         with _opener.open(req, timeout=_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         origin = url_origin(board)
+        prefix = f"gw/{origin[1]}-{origin[2]}/"  # board host-port keeps names unique across boards
         out: dict[str, dict] = {}
         for p in (data.get("peers") if isinstance(data, dict) else None) or []:
             if not isinstance(p, dict):
@@ -85,7 +86,7 @@ class GwPeers:
                 logger.warning("a2a-switchboard: ignoring directory peer %r: url %r is off the switchboard origin",
                                name, rel)
                 continue
-            out[f"gw/{name}"] = {"url": f"{board}/peer/{name}/",
+            out[prefix + name] = {"url": f"{board}/peer/{name}/",
                                  "auth": {"type": "bearer", "token": token},
                                  "capabilities": _skill_names(p.get("skills"))}
         return out
@@ -104,7 +105,7 @@ class GwPeers:
                         logger.warning("a2a-switchboard[%s]: directory fetch failed: %s", alias, exc)
                 self._fetched = time.monotonic()
             merged: dict[str, dict] = {}
-            for alias, _ in self._boards:  # same name on two boards: first configured board wins
+            for alias, _ in self._boards:  # same board listed twice: first configured alias wins
                 for name, entry in self._by_board.get(alias, {}).items():
                     merged.setdefault(name, entry)
             return merged

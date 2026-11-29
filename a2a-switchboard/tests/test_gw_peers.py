@@ -77,7 +77,9 @@ class GwPeersTest(unittest.TestCase):
         SEEN.clear()
         self.mod: Any = types.ModuleType("fake_a2a.tools")
         self.mod._TOOLS = {"a2a_call": None}
-        self.mod._configured_peers = lambda: {"gw/alice": {"url": "http://explicit/"}, "mine": {"url": "http://x/"}}
+        self.gwname = f"gw/127.0.0.1-{self.srv.server_port}/"
+        self.mod._configured_peers = lambda: {self.gwname + "alice": {"url": "http://explicit/"},
+                                              "mine": {"url": "http://x/"}}
         self.mod._rpc_url = lambda base, card: (card or {}).get("url") or base.rstrip("/")
         self.mod._http_json = lambda *a, **k: "orig"
         sys.modules["fake_a2a.tools"] = self.mod
@@ -89,14 +91,15 @@ class GwPeersTest(unittest.TestCase):
 
     def test_merge_and_filtering(self):
         peers = self.mod._configured_peers()
-        self.assertEqual(peers["gw/alice"], {"url": "http://explicit/"})  # explicit wins
+        self.assertEqual(peers[self.gwname + "alice"], {"url": "http://explicit/"})  # explicit wins
         self.assertIn("mine", peers)
-        gwp = peers["gw/gateway"]
+        gwp = peers[self.gwname + "gateway"]
         self.assertEqual(gwp["url"], f"{self.board}/peer/gateway/")
         self.assertEqual(gwp["auth"], {"type": "bearer", "token": "ct_fleet"})
-        for skipped in ("gw/me", "gw/evil", "gw/.."):
-            self.assertNotIn(skipped, peers)
-        self.assertEqual(self.gw.peers()["gw/alice"]["capabilities"], ["code", "research"])
+        for skipped in ("me", "evil", ".."):
+            self.assertNotIn(self.gwname + skipped, peers)
+        self.assertFalse(any(k.startswith("gw/") and not k.startswith(self.gwname) for k in peers))
+        self.assertEqual(self.gw.peers()[self.gwname + "alice"]["capabilities"], ["code", "research"])
         self.assertEqual(SEEN[0], ("/.well-known/agent.json", "Bearer ct_fleet"))
         self.mod._configured_peers()  # cached: no second directory fetch
         self.assertEqual(len(SEEN), 1)

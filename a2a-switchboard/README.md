@@ -205,7 +205,8 @@ hermes gateway restart
    show `src: hermes-macbook-m1`, not a bootstrap class.
 
 6. **gw/\* peers** — in a chat, `a2a_list` shows every accepted directory
-   peer as `gw/<name>` (yourself excluded); `a2a_call agent=gw/<name>` and
+   peer as `gw/<board-host>-<board-port>/<name>` (yourself excluded), e.g.
+   `gw/192.168.7.50-9920/vscode-9910`; `a2a_call` with that name and
    `a2a_orchestrate` (matched on the peer's skills) route through the board.
 
 ## gw/\* peers in the a2a toolset
@@ -223,8 +224,8 @@ functions in Hermes' a2a tools module (`gw_peers.py`):
   (stock urllib would replay the bearer token to the redirect target).
 
 Directory entries whose URL is off the board origin are ignored, as are
-boards without a stored caller token. Same name on two boards: first
-configured board wins. The a2a tools still only appear when Hermes' own gate
+boards without a stored caller token. The board host and port in the name
+keep same-named peers on different boards apart. The a2a tools still only appear when Hermes' own gate
 is met (`a2a_agents`, `A2A_PORT`, or `platforms.a2a.enabled`). Needs
 `plugins.isolation: in_process` (the default).
 
