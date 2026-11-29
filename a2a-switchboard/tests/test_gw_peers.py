@@ -170,6 +170,8 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("HALTED", rt.status_lines()[0])
         client._request = lambda *a: (200, {"state": "accepted"})
         self.assertEqual(rt.register_now(), ["rt: registered, reverse channel on"])
+        self.assertEqual(rt.register_now("rt"), ["rt: registered, reverse channel on"])  # one board by name
+        self.assertEqual(rt.register_now("nope"), [])
         self.assertIn("registered · channel on", rt.status_lines()[0])
         self.assertIn("    board: unreachable at http://127.0.0.1:1", rt.status_lines()[1])  # check() ran
         self.assertEqual(rt.status_lines()[2], "    channel: connected since now")

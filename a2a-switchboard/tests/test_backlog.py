@@ -167,6 +167,8 @@ class DeregisterTest(unittest.TestCase):
         cmd = pkg._switchboard_command(None, {"peer_name": "me"})
         self.assertIn("does not run in this process", cmd("deregister"))  # module runtime not started here
         self.assertEqual(cmd("deregister a b"), pkg._USAGE)
+        self.assertIn("does not run in this process", cmd("register fleet"))
+        self.assertEqual(cmd("register a b"), pkg._USAGE)
         self.assertEqual(cmd("status extra"), pkg._USAGE)
 
 

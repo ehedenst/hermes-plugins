@@ -266,7 +266,7 @@ Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s 
 |---|---|
 | `/switchboard` | Status: per board registered / not registered / UNREACHABLE / HALTED / DEREGISTERED, reverse channel on/off, caller token stored; `board:` what the startup check found at the URL; `hint:` what to do about a failed or pending registration; per channel: connected since, last ping, requests ok/failed, last error; cached gw/\* peers (unhealthy ones marked) and directory errors |
 | `/switchboard refresh` | Refetch the peer directory now (ignores the 60 s cache) |
-| `/switchboard register` | Re-run registration on every board now and reopen channels; clears a halt |
+| `/switchboard register [board]` | Re-run registration now on one board (every board when none is named) and reopen its channel; clears a halt or a deregister |
 | `/switchboard peers` | Every gw/\* peer with health, route (channel/direct) and capabilities; refetches when the cache is stale |
 | `/switchboard deregister [board]` | Leave one board (or all): `DELETE /register`, channel closed, heartbeats stop. `/switchboard register` or a gateway restart rejoins; remove the board from `gateways` to leave for good |
 

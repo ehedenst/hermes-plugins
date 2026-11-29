@@ -236,10 +236,11 @@ class _Runtime:
             chan.start()
         return ""
 
-    def register_now(self) -> list[str]:
-        """/switchboard register: force a registration on every board, clearing any halt."""
+    def register_now(self, board: str = "") -> list[str]:
+        """/switchboard register [board]: force a registration on one board (every board
+        when none is named), clearing any halt."""
         with self._lock:
-            clients = list(self._clients)
+            clients = [c for c in self._clients if not board or c.board_name == board]
         lines = []
         for client in clients:
             client.check()
@@ -495,7 +496,7 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     return gw
 
 
-_USAGE = "Usage: /switchboard [refresh|register|peers|deregister [board]]"
+_USAGE = "Usage: /switchboard [refresh|register [board]|peers|deregister [board]]"
 
 
 def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
@@ -517,13 +518,15 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
             if gw is None:
                 return "gw/* peers are disabled on this Hermes (see log)."
             return "\n".join(gw.peer_lines())
-        if sub == "register":
+        if sub == "register" and len(args) <= 2:
             if not _runtime._started:
                 return (f"Registration does not run in this process ({why_idle}). "
                         "Run /switchboard register from a gateway chat, or `hermes gateway restart`.")
-            lines = _runtime.register_now()
-            return "\n".join(["Registration re-run:", *(f"  {ln}" for ln in lines)]
-                             if lines else ["No boards yet (startup still running?)."])
+            board = args[1] if len(args) == 2 else ""
+            lines = _runtime.register_now(board)
+            if not lines:
+                return f"No board named {board!r}." if board else "No boards yet (startup still running?)."
+            return "\n".join(["Registration re-run:", *(f"  {ln}" for ln in lines)])
         if sub == "deregister" and len(args) <= 2:
             if not _runtime._started:
                 return (f"Registration does not run in this process ({why_idle}). "
@@ -533,7 +536,8 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
             if not lines:
                 return f"No board named {board!r}." if board else "No boards yet (startup still running?)."
             return "\n".join(["Deregistered:", *(f"  {ln}" for ln in lines),
-                              "Rejoin with /switchboard register (a gateway restart rejoins too)."])
+                              f"Rejoin with /switchboard register {board}".rstrip()
+                              + " (a gateway restart rejoins too)."])
         if sub or len(args) > 1:
             return _USAGE
         lines = [f"a2a-switchboard: peer {peer_name!r}"]
@@ -559,10 +563,10 @@ def register(ctx) -> None:
     gw = _register_gw_peers(ctx, cfg)
     ctx.register_command("switchboard", _switchboard_command(gw, cfg),
                          description="Switchboard status; refresh = refetch peer directory; "
-                                     "register = re-run registration now (clears a halt); "
+                                     "register [board] = re-run registration now (clears a halt); "
                                      "peers = gw/* peers with health; "
                                      "deregister [board] = leave a board",
-                         args_hint="[refresh|register|peers|deregister [board]]")
+                         args_hint="[refresh|register [board]|peers|deregister [board]]")
     # Defer to a worker thread: register() runs inside plugin discovery and
     # must never block process startup on network I/O.
     threading.Thread(
