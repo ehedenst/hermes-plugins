@@ -35,7 +35,8 @@ logger = logging.getLogger(__name__)
 _NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _TTL = 60.0  # s between directory refreshes
 _TIMEOUT = 5  # s per directory fetch
-_MARK = "_a2a_switchboard_patched"
+_MARK = "_a2a_switchboard_patched"  # the GwPeers currently wired into a module
+_ORIG = "_a2a_switchboard_orig"  # the module's stock functions, kept across reloads
 _opener = urllib.request.build_opener(NoRedirectHandler)
 
 
@@ -181,10 +182,11 @@ class GwPeers:
         return merged
 
     def patch(self) -> None:
-        """Swap the functions in every loaded a2a tools module (idempotent)."""
+        """Swap the functions in every loaded a2a tools module (idempotent). A module wired
+        by an older copy of this plugin (in-process reload) is rewired to this one."""
         for name, mod in list(sys.modules.items()):
             try:
-                if (not name.endswith(".tools") or getattr(mod, _MARK, False)
+                if (not name.endswith(".tools") or getattr(mod, _MARK, None) is self
                         or "a2a_call" not in (getattr(mod, "_TOOLS", None) or {})
                         or not all(callable(getattr(mod, f, None))
                                    for f in ("_configured_peers", "_rpc_url", "_http_json"))):
@@ -196,7 +198,10 @@ class GwPeers:
             logger.info("a2a-switchboard: gw/* peers wired into %s", name)
 
     def _patch_module(self, mod: Any) -> None:
-        orig_peers, orig_rpc, orig_http = mod._configured_peers, mod._rpc_url, mod._http_json
+        # Wrap the stock functions, never an older copy's wrappers (no chains after reloads).
+        if getattr(mod, _ORIG, None) is None:
+            setattr(mod, _ORIG, (mod._configured_peers, mod._rpc_url, mod._http_json))
+        orig_peers, orig_rpc, orig_http = getattr(mod, _ORIG)
 
         def _configured_peers() -> dict:
             return {**self.peers(), **(orig_peers() or {})}
@@ -213,4 +218,4 @@ class GwPeers:
                 return json.loads(resp.read().decode("utf-8"))
 
         mod._configured_peers, mod._rpc_url, mod._http_json = _configured_peers, _rpc_url, _http_json
-        setattr(mod, _MARK, True)
+        setattr(mod, _MARK, self)

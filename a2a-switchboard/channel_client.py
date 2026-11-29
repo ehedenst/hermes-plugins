@@ -28,6 +28,7 @@ import json
 import logging
 import ssl
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import urllib.error
 import urllib.parse
@@ -51,6 +52,9 @@ _BODY_CAP = 4 * 1024 * 1024
 _SSE_CONNECT_TIMEOUT = 60
 _LOCAL_FORWARD_TIMEOUT = 600
 _RESPONSE_POST_TIMEOUT = 30
+
+# Concurrent deliveries per channel; the rest queue (the board caps its queue at 256).
+_MAX_DELIVERIES = 8
 
 
 class ChannelClient:
@@ -91,6 +95,8 @@ class ChannelClient:
         self._stop_event = threading.Event()
         self._chan_secret: Optional[str] = None
         self._delay = _INITIAL_DELAY
+        self._pool: Optional[ThreadPoolExecutor] = None
+        self._pool_lock = threading.Lock()
 
         # Observability for /switchboard (guarded by _stats_lock).
         self._stats_lock = threading.Lock()
@@ -147,6 +153,10 @@ class ChannelClient:
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
         self._thread = None
+        with self._pool_lock:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)  # running deliveries still post their reply
         logger.info("a2a-switchboard[%s]: reverse channel stopped", self._peer_name)
 
     @property
@@ -184,7 +194,8 @@ class ChannelClient:
                 "a2a-switchboard[%s]: channel connected (HTTP %s)",
                 self._peer_name, resp.status,
             )
-            self._delay = _INITIAL_DELAY
+            # Backoff resets on `hello`, not here: a board that accepts and drops at once
+            # must not pull us into a 1s reconnect loop.
             self._chan_secret = None
             with self._stats_lock:
                 self._connected_at = time.time()
@@ -234,20 +245,23 @@ class ChannelClient:
         if event_type == "hello":
             self._handle_hello(data)
         elif event_type == "request":
-            # Deliveries execute off the SSE read loop so a slow local agent
-            # can never stall subsequent events (ping keeps the flow alive).
-            threading.Thread(
-                target=self._handle_request,
-                args=(data,),
-                name=f"a2a-channel-req-{self._peer_name}",
-                daemon=True,
-            ).start()
+            # Deliveries execute off the SSE read loop so a slow local agent can never
+            # stall subsequent events (ping keeps the flow alive), on a bounded pool.
+            # The reply is bound to the secret of the connection that received it.
+            self._submit(self._handle_request, data, self._chan_secret)
         elif event_type == "ping":
             logger.debug("a2a-switchboard[%s]: ping", self._peer_name)
         else:
             logger.debug(
                 "a2a-switchboard[%s]: unknown event %r", self._peer_name, event_type
             )
+
+    def _submit(self, fn: Any, *args: Any) -> None:
+        with self._pool_lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=_MAX_DELIVERIES,
+                                                thread_name_prefix=f"a2a-channel-req-{self._peer_name}")
+            self._pool.submit(fn, *args)
 
     def _handle_hello(self, data: str) -> None:
         # Boards send the secret as a raw token; JSON accepted for forward-compat.
@@ -262,6 +276,7 @@ class ChannelClient:
         except (json.JSONDecodeError, TypeError):
             secret = data
         self._chan_secret = secret or None
+        self._delay = _INITIAL_DELAY  # the board really serves us: reset the reconnect backoff
         logger.info(
             "a2a-switchboard[%s]: hello, chan_secret=%s",
             self._peer_name,
@@ -270,7 +285,7 @@ class ChannelClient:
 
     # ── request delivery ─────────────────────────────────────────────────
 
-    def _handle_request(self, data: str) -> None:
+    def _handle_request(self, data: str, conn_secret: Optional[str] = None) -> None:
         try:
             envelope = json.loads(data)
         except json.JSONDecodeError as exc:
@@ -282,7 +297,10 @@ class ChannelClient:
         path = envelope.get("path", "/")
         query = envelope.get("query") or ""
         headers = envelope.get("headers") or {}
-        chan_secret = envelope.get("chan_secret")
+        chan_secret = conn_secret or envelope.get("chan_secret")
+        if conn_secret and envelope.get("chan_secret") not in (None, conn_secret):
+            logger.warning("a2a-switchboard[%s]: envelope id=%s carries another connection's secret; "
+                           "replying with this connection's", self._peer_name, envelope.get("id"))
 
         try:
             body = base64.b64decode(envelope.get("body_b64") or "", validate=False)
@@ -329,19 +347,29 @@ class ChannelClient:
             with urllib.request.urlopen(
                 local_req, timeout=_LOCAL_FORWARD_TIMEOUT
             ) as resp:
-                return resp.status, dict(resp.headers), resp.read(_BODY_CAP)
+                return self._capped(resp.status, dict(resp.headers), resp.read(_BODY_CAP + 1))
         except urllib.error.HTTPError as exc:
-            return (
-                exc.code,
-                dict(exc.headers) if exc.headers else {},
-                exc.read() if exc.fp else b"",
-            )
+            try:
+                body = exc.read(_BODY_CAP + 1) if exc.fp else b""
+            finally:
+                exc.close()
+            return self._capped(exc.code, dict(exc.headers) if exc.headers else {}, body)
         except Exception as exc:
             logger.error(
                 "a2a-switchboard[%s]: local forward failed: %s", self._peer_name, exc
             )
             self._note(error=f"local forward failed: {exc}")
             return 502, {}, json.dumps({"error": str(exc)}).encode("utf-8")
+
+    def _capped(self, status: int, headers: dict, body: bytes) -> tuple[int, dict, bytes]:
+        """The board drops replies over 4 MiB; a cut-off body would be broken JSON. Say so."""
+        if len(body) <= _BODY_CAP:
+            return status, headers, body
+        logger.error("a2a-switchboard[%s]: local response over %d bytes, replying 502",
+                     self._peer_name, _BODY_CAP)
+        self._note(error=f"local response over {_BODY_CAP} bytes")
+        return 502, {"Content-Type": "application/json"}, json.dumps(
+            {"error": f"response exceeds the switchboard's {_BODY_CAP}-byte limit"}).encode("utf-8")
 
     def _post_response(
         self,

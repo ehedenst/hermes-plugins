@@ -52,7 +52,7 @@ Also fixed: a fresh gateway skipped registration with `gateway_only: true`
 | Channel status | Per board in `/switchboard`: connected since, last ping, requests served/failed, last error |
 | `/switchboard peers` | Each `gw/*` peer with health and capabilities |
 
-## Phase 3 — robustness (TODO.md B7–B13, B15)
+## Phase 3 — robustness (done; TODO.md B7–B13, B15)
 
 Body cap returns 502, bounded delivery pool, `chan_secret` from `hello`,
 smarter backoff reset, a stoppable heartbeat, fewer retries against

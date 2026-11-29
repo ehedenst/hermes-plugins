@@ -46,27 +46,27 @@ Features, no bugs; see PLAN.md. Fixed along the way:
   `_HERMES_GATEWAY`. The start thread now waits up to 60s for the gateway to
   show up (`e6b1b55`).
 
-## Phase 3 — robustness
+## Phase 3 — robustness (done)
 
-- [ ] **B7.** Local responses over 4 MiB are cut off silently, which breaks the
+- [x] **B7.** Local responses over 4 MiB are cut off silently, which breaks the
   JSON. `HTTPError` bodies have no size cap at all. Fix: return a clean 502
   with an error message when the cap is exceeded.
-- [ ] **B8.** Every delivered request starts a new thread, with no limit. Fix:
+- [x] **B8.** Every delivered request starts a new thread, with no limit. Fix:
   use a bounded `ThreadPoolExecutor`.
-- [ ] **B9.** Responses echo the envelope's `chan_secret` instead of the one
+- [x] **B9.** Responses echo the envelope's `chan_secret` instead of the one
   received in `hello`.
-- [ ] **B10.** The reconnect backoff resets as soon as the connection opens.
+- [x] **B10.** The reconnect backoff resets as soon as the connection opens.
   When a board accepts and then immediately drops the connection, the plugin
   reconnects every second. Reset the backoff only after a stable period or the
   first event.
-- [ ] **B11.** The heartbeat thread is never stopped by `shutdown()`.
-- [ ] **B12.** When a board is unreachable (code 0), each beat still makes both
+- [x] **B11.** The heartbeat thread is never stopped by `shutdown()`.
+- [x] **B12.** When a board is unreachable (code 0), each beat still makes both
   a PATCH and a POST attempt.
-- [ ] **B13.** Clean-ups:
+- [x] **B13.** Clean-ups:
   - remove the leftover `startled :=` walrus in `_Runtime.start`;
   - move the parsing of `peer_name` and `gateways`, now copied in three
     places, into one helper.
-- [ ] **B15.** Reloading the plugin inside a running gateway (e.g. after
+- [x] **B15.** Reloading the plugin inside a running gateway (e.g. after
   `hermes plugins update`) imports a fresh module with a fresh `_runtime`,
   while the old copy's channel and heartbeat threads keep running, so the
   board sees two channels for one peer until the gateway restarts. Fix: keep

@@ -177,6 +177,7 @@ class GatewayClient:
         self._post_only = False
         self._last_beat = 0.0
         self._registered = False
+        self._unreachable = False  # log an outage once, not every beat
         # Non-empty after 403 (revoked) / 409 (name owned by another identity): heartbeats
         # stop until a forced register (/switchboard register) clears it.
         self.halted = ""
@@ -267,7 +268,12 @@ class GatewayClient:
                 self._last_beat = now
                 if code == 200:
                     self._registered = True
+                    self._note_reachable()
                     return True
+                if code == 0:
+                    # Board unreachable: a POST would fail the same way. Try again next beat.
+                    self._note_unreachable("PATCH")
+                    return False
                 if code == 401 or code == 404:
                     # dead token / entry deleted — re-mint below
                     self._clear_caller()
@@ -314,6 +320,10 @@ class GatewayClient:
             body["upstream_token"] = self.upstream_token
 
         code, resp = self._request("POST", "/register", body, self.token)
+        if code == 0:
+            self._note_unreachable("POST")
+            return False
+        self._note_reachable()
         if code in (403, 409):
             self._halt("POST", code, resp)
             return False
@@ -337,6 +347,17 @@ class GatewayClient:
             ", caller_token minted" if minted else "",
         )
         return resp.get("state") in ("accepted", "updated", "registered")
+
+    def _note_unreachable(self, method: str) -> None:
+        level = logging.DEBUG if self._unreachable else logging.WARNING
+        self._unreachable = True
+        logger.log(level, "a2a-switchboard[%s]: board unreachable (%s /register); retrying every beat",
+                   self.board_name, method)
+
+    def _note_reachable(self) -> None:
+        if self._unreachable:
+            self._unreachable = False
+            logger.info("a2a-switchboard[%s]: board reachable again", self.board_name)
 
     def _halt(self, method: str, code: int, body: dict | None) -> None:
         detail = (body or {}).get("status") or (body or {}).get("detail") or "denied"

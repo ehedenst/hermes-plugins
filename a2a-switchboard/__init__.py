@@ -91,6 +91,15 @@ def _wait_for_gateway(timeout: float = _GATEWAY_WAIT_SEC, step: float = 0.5) -> 
     return True
 
 
+def _peer_name(cfg: dict[str, Any]) -> str:
+    return str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
+
+
+def _gateways(cfg: dict[str, Any]) -> list[Any]:
+    gateways = cfg.get("gateways") or []
+    return [gateways] if isinstance(gateways, dict) else list(gateways)  # tolerate a single mapping
+
+
 class _Runtime:
     """Owns the per-board GatewayClient + ChannelClient pairs."""
 
@@ -102,6 +111,8 @@ class _Runtime:
         self._local_port = 9900
         self._ensure_on: Any = True
         self._channel_cls: Any = None
+        self._stop = threading.Event()
+        self._heartbeat: Optional[threading.Thread] = None
 
     def start(self, cfg: dict[str, Any]) -> str:
         from .switchboard_client import (
@@ -110,9 +121,7 @@ class _Runtime:
             store_caller_token,
         )
 
-        gateways = cfg.get("gateways") or []
-        if isinstance(gateways, dict):  # tolerate single-mapping shorthand
-            gateways = [gateways]
+        gateways = _gateways(cfg)
         if not gateways:
             return "no gateways configured (settings.gateways)"
 
@@ -124,7 +133,7 @@ class _Runtime:
             "A2A_SWITCHBOARD_CALLER_TOKENS",
         )
         upstream = (os.environ.get("A2A_SWITCHBOARD_UPSTREAM_TOKEN", "") or "").strip()
-        peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
+        peer_name = _peer_name(cfg)
         public_url = str(cfg.get("public_url") or "").strip()
 
         try:
@@ -188,7 +197,7 @@ class _Runtime:
             else:
                 started.append(alias)
 
-        parts = [f"channels on: {', '.join(startled) if (startled := started) else 'none'}"]
+        parts = [f"channels on: {', '.join(started) or 'none'}"]
         parts += [f"[{n}]" for n in notes]
         self._start_heartbeat(cfg)
         return "; ".join(parts)
@@ -244,6 +253,7 @@ class _Runtime:
         lines = []
         for c in clients:
             state = (f"HALTED ({c.halted})" if c.halted
+                     else "UNREACHABLE" if c._unreachable
                      else "registered" if c._registered else "not registered")
             chan = channels.get(c.board_name)
             chan_state = "on" if chan is not None and chan.is_running else "off"
@@ -262,10 +272,7 @@ class _Runtime:
             interval = 60
 
         def _loop() -> None:
-            import time
-
-            while True:
-                time.sleep(interval)
+            while not self._stop.wait(interval):
                 with self._lock:
                     clients = list(self._clients)
                     channels = dict(self._channels)
@@ -293,13 +300,18 @@ class _Runtime:
                             "a2a-switchboard[%s]: channel revive failed: %s", alias, exc
                         )
 
-        threading.Thread(
-            target=_loop, name="a2a-switchboard-heartbeat", daemon=True
-        ).start()
+        if self._heartbeat is not None and self._heartbeat.is_alive():
+            return
+        self._stop.clear()
+        self._heartbeat = threading.Thread(target=_loop, name="a2a-switchboard-heartbeat", daemon=True)
+        self._heartbeat.start()
 
     def stop(self) -> None:
+        """Stop the heartbeat and every reverse channel (shutdown, or a newer copy taking over)."""
+        self._stop.set()
         with self._lock:
             channels, self._channels = self._channels, {}
+            self._clients = []
         for chan in channels.values():
             try:
                 chan.stop()
@@ -308,6 +320,24 @@ class _Runtime:
 
 
 _runtime = _Runtime()
+
+# A reload (e.g. `hermes plugins update` in a running gateway) imports a fresh copy of
+# this module; the old copy's channel and heartbeat threads would keep running beside
+# the new ones. The live runtime is parked on `sys` so the next copy can stop it.
+_LIVE_ATTR = "_a2a_switchboard_live_runtime"
+
+
+def _retire_previous() -> None:
+    old = getattr(sys, _LIVE_ATTR, None)
+    if old is None or old is _runtime:
+        return
+    try:
+        old.stop()
+        logger.info("a2a-switchboard: stopped the previous plugin copy's channels (reload)")
+    except Exception as exc:
+        logger.warning("a2a-switchboard: could not stop the previous copy: %s", exc)
+    if getattr(sys, _LIVE_ATTR, None) is old:
+        delattr(sys, _LIVE_ATTR)
 
 
 _SKILL_DESC_LIMIT = 300  # chars per skill in the card; full text stays in SKILL.md
@@ -395,12 +425,14 @@ def _agent_card(peer_name: str) -> Optional[dict]:
 
 
 def _maybe_start(ctx: Any, cfg: dict[str, Any]) -> None:
+    _retire_previous()  # a reload: the old copy's channels go before ours open (no-op on a first load)
     if cfg.get("gateway_only", True) and not _wait_for_gateway():
         logger.info("a2a-switchboard: gateway_only=true, non-gateway process — skipping")
         return
     if _runtime._started:
         return
     _runtime._started = True
+    setattr(sys, _LIVE_ATTR, _runtime)
     status = _runtime.start(cfg)
     logger.info("a2a-switchboard: %s", status)
 
@@ -413,13 +445,9 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     except Exception as exc:  # older Hermes without NoRedirectHandler etc.
         logger.warning("a2a-switchboard: gw/* peers disabled: %s", exc)
         return None
-    gateways = cfg.get("gateways") or []
-    if isinstance(gateways, dict):
-        gateways = [gateways]
     boards = [(str(g["name"]).strip(), str(g["url"]).strip())
-              for g in gateways if isinstance(g, dict) and g.get("name") and g.get("url")]
-    peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
-    gw = GwPeers(boards, peer_name, hide_unhealthy=cfg.get("hide_unhealthy") is True)
+              for g in _gateways(cfg) if isinstance(g, dict) and g.get("name") and g.get("url")]
+    gw = GwPeers(boards, _peer_name(cfg), hide_unhealthy=cfg.get("hide_unhealthy") is True)
 
     def _on_pre_tool_call(tool_name: str = "", **_: Any) -> None:
         if str(tool_name).startswith("a2a_"):
@@ -439,7 +467,7 @@ _USAGE = "Usage: /switchboard [refresh|register|peers]"
 def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
     """/switchboard: status · refresh: refetch the peer directory · register: re-run
     registration now (clears a 403/409 halt) · peers: gw/* peers with health."""
-    peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
+    peer_name = _peer_name(cfg)
     why_idle = ("gateway_only=true" if cfg.get("gateway_only", True)
                 else "startup has not run here yet")
 
@@ -480,6 +508,8 @@ def register(ctx) -> None:
     cfg = _settings(ctx)
     if not cfg.get("gateways"):
         logger.info("a2a-switchboard: no settings.gateways configured — inactive")
+        # Stopping joins channel threads: never on the plugin-discovery thread.
+        threading.Thread(target=_retire_previous, name="a2a-switchboard-retire", daemon=True).start()
         return
     gw = _register_gw_peers(ctx, cfg)
     ctx.register_command("switchboard", _switchboard_command(gw, cfg),
@@ -497,3 +527,5 @@ def register(ctx) -> None:
 def shutdown() -> None:
     """Best-effort teardown (exported for hosts that call it)."""
     _runtime.stop()
+    if getattr(sys, _LIVE_ATTR, None) is _runtime:
+        delattr(sys, _LIVE_ATTR)
