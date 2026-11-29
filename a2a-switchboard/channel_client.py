@@ -28,6 +28,7 @@ import json
 import logging
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -91,6 +92,38 @@ class ChannelClient:
         self._chan_secret: Optional[str] = None
         self._delay = _INITIAL_DELAY
 
+        # Observability for /switchboard (guarded by _stats_lock).
+        self._stats_lock = threading.Lock()
+        self._connected_at: Optional[float] = None  # wall clock of the current connection
+        self._last_event: Optional[float] = None  # monotonic: last ping/event/keepalive
+        self._served = 0
+        self._failed = 0
+        self._last_error = ""
+
+    # ── observability ────────────────────────────────────────────────────
+
+    def _note(self, *, served: int = 0, failed: int = 0, error: str = "", event: bool = False) -> None:
+        with self._stats_lock:
+            self._served += served
+            self._failed += failed
+            if error:
+                self._last_error = error[:200]
+            if event:
+                self._last_event = time.monotonic()
+
+    def status_text(self) -> str:
+        """One line for /switchboard: connection age, last ping, request counts, last error."""
+        with self._stats_lock:
+            connected_at, last_event = self._connected_at, self._last_event
+            served, failed, error = self._served, self._failed, self._last_error
+        if connected_at is not None:
+            conn = "connected since " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(connected_at))
+        else:
+            conn = "reconnecting" if self.is_running else "stopped"
+        ping = f"last ping {int(time.monotonic() - last_event)}s ago" if last_event is not None else "no ping yet"
+        text = f"{conn} · {ping} · requests {served} ok / {failed} failed"
+        return text + (f" · last error: {error}" if error else "")
+
     # ── lifecycle ────────────────────────────────────────────────────────
 
     def start(self) -> None:
@@ -129,6 +162,7 @@ class ChannelClient:
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
+                self._note(error=f"channel dropped: {exc}")
                 logger.warning(
                     "a2a-switchboard[%s]: channel dropped (%s); reconnect in %.1fs",
                     self._peer_name, exc, self._delay,
@@ -152,7 +186,13 @@ class ChannelClient:
             )
             self._delay = _INITIAL_DELAY
             self._chan_secret = None
-            self._read_sse_stream(resp)
+            with self._stats_lock:
+                self._connected_at = time.time()
+            try:
+                self._read_sse_stream(resp)
+            finally:
+                with self._stats_lock:
+                    self._connected_at = None
 
     def _read_sse_stream(self, resp: Any) -> None:
         event_type: Optional[str] = None
@@ -178,7 +218,7 @@ class ChannelClient:
                     event_type = None
                     data_lines = []
                 elif line.startswith(":"):
-                    continue  # SSE keepalive comment
+                    self._note(event=True)  # SSE keepalive comment
                 elif ":" in line:
                     field, value = line.split(":", 1)
                     field = field.strip()
@@ -190,6 +230,7 @@ class ChannelClient:
                     data_lines.append(line[4:].strip())
 
     def _handle_event(self, event_type: str, data: str) -> None:
+        self._note(event=True)
         if event_type == "hello":
             self._handle_hello(data)
         elif event_type == "request":
@@ -254,7 +295,9 @@ class ChannelClient:
         )
 
         status, resp_headers, resp_body = self._forward_local(method, path, query, headers, body)
-        self._post_response(req_id, status, resp_headers, resp_body, chan_secret)
+        posted = self._post_response(req_id, status, resp_headers, resp_body, chan_secret)
+        ok = posted and status < 500
+        self._note(served=int(ok), failed=int(not ok))
 
     def _forward_local(
         self, method: str, path: str, query: str, headers: dict, body: bytes
@@ -297,6 +340,7 @@ class ChannelClient:
             logger.error(
                 "a2a-switchboard[%s]: local forward failed: %s", self._peer_name, exc
             )
+            self._note(error=f"local forward failed: {exc}")
             return 502, {}, json.dumps({"error": str(exc)}).encode("utf-8")
 
     def _post_response(
@@ -306,7 +350,7 @@ class ChannelClient:
         headers: dict,
         body: bytes,
         chan_secret: Optional[str],
-    ) -> None:
+    ) -> bool:
         url = "{}/channel/response/{}?name={}".format(
             self._board_url,
             urllib.parse.quote(str(req_id), safe=""),
@@ -329,11 +373,14 @@ class ChannelClient:
         try:
             with open_credentialed_url(req, timeout=_RESPONSE_POST_TIMEOUT) as resp:
                 resp.read()
+            return True
         except Exception as exc:
             logger.error(
                 "a2a-switchboard[%s]: response post failed (id=%s): %s",
                 self._peer_name, req_id, exc,
             )
+            self._note(error=f"response post failed: {exc}")
+            return False
 
     def _make_ssl_context(self) -> Optional[ssl.SSLContext]:  # pragma: no cover
         # Kept for callers that probed the old helper; open_credentialed_url

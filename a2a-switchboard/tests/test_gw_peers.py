@@ -158,6 +158,9 @@ class RuntimeTest(unittest.TestCase):
             def stop(self):
                 self.is_running = False
 
+            def status_text(self):
+                return "connected since now"
+
         client = switchboard_client.GatewayClient(board_name="rt", url="http://127.0.0.1:1",
                                                   token="agw_rt", peer_name="me")  # noqa: S106 - fixture
         client._request = lambda *a: (409, {"detail": "name taken"})
@@ -168,6 +171,7 @@ class RuntimeTest(unittest.TestCase):
         client._request = lambda *a: (200, {"state": "accepted"})
         self.assertEqual(rt.register_now(), ["rt: registered, reverse channel on"])
         self.assertIn("registered · channel on", rt.status_lines()[0])
+        self.assertEqual(rt.status_lines()[1], "    channel: connected since now")
         old = rt._channels["rt"]
         switchboard_client.store_caller_token("rt", "http://127.0.0.1:1", "me", "ct_new")  # re-registration minted a new token
         rt.register_now()

@@ -24,7 +24,7 @@ Make a Hermes agent a reliable member of an a2a-switchboard fleet:
 - `tools.override` declared in `plugin.yaml`; the plugin passes Hermes'
   install scan as SAFE.
 
-## Phase 1 — correctness and security (one commit)
+## Phase 1 — correctness and security (done)
 
 Fix TODO.md B1–B6, each with a unit test:
 
@@ -40,7 +40,7 @@ Fix TODO.md B1–B6, each with a unit test:
 New tests cover the registration ladder, the token store and envelope path
 validation, alongside the existing `gw_peers` tests.
 
-## Phase 2 — health and status features
+## Phase 2 — health and status features (done)
 
 | Feature | Details |
 |---------|---------|

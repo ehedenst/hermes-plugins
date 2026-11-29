@@ -46,3 +46,8 @@ gateway_only: true
 # self-heals via the heartbeat; false = direct-only (board delivers at the
 # pinned URL; no SSE is opened).
 ensure_channel_on: true
+
+# Leave peers the board reports as unhealthy out of the gw/* entries in
+# a2a_list / a2a_call / a2a_orchestrate. Default false: they stay listed
+# (marked UNHEALTHY in /switchboard) and a call fails with the board's error.
+hide_unhealthy: false

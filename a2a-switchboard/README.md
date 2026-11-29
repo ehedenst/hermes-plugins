@@ -98,6 +98,7 @@ plugins:
         heartbeat_sec: 60                  # PATCH heartbeat interval (min 60)
         gateway_only: true                 # channels only in gateway/web processes
         ensure_channel_on: true            # keep the reverse channel open (default)
+        hide_unhealthy: false              # true = leave unhealthy peers out of gw/*
 ```
 
 **`ensure_channel_on` — keep the reverse channel pinned on.** `true` (the
@@ -257,9 +258,10 @@ Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s 
 
 | Command | Does |
 |---|---|
-| `/switchboard` | Status: per board registered / not registered / HALTED, reverse channel on/off, caller token stored; cached gw/\* peers and directory errors |
+| `/switchboard` | Status: per board registered / not registered / HALTED, reverse channel on/off, caller token stored; per channel: connected since, last ping, requests ok/failed, last error; cached gw/\* peers (unhealthy ones marked) and directory errors |
 | `/switchboard refresh` | Refetch the peer directory now (ignores the 60 s cache) |
 | `/switchboard register` | Re-run registration on every board now and reopen channels; clears a halt |
+| `/switchboard peers` | Every gw/\* peer with health, route (channel/direct) and capabilities; refetches when the cache is stale |
 
 Registration state lives in the gateway process, so with `gateway_only: true`
 run `register` from a gateway chat; a CLI session says so instead.

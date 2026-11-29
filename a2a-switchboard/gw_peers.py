@@ -50,20 +50,22 @@ def _skill_names(skills: Any) -> list[str]:
 
 
 class GwPeers:
-    def __init__(self, boards: list[tuple[str, str]], self_name: str) -> None:
+    def __init__(self, boards: list[tuple[str, str]], self_name: str, hide_unhealthy: bool = False) -> None:
         # config order = precedence; http(s) only, so a2a traffic can never be sent to file:/custom schemes
         self._boards = [(alias, url.rstrip("/")) for alias, url in boards
                         if urllib.parse.urlparse(url).scheme in ("http", "https")]
         self._self = self_name
+        self._hide_unhealthy = hide_unhealthy
         self._lock = threading.Lock()
         self._by_board: dict[str, dict[str, dict]] = {}
+        self._meta: dict[str, dict] = {}  # gw name -> {"healthy", "channel"} from the directory
         self._errors: dict[str, str] = {}  # alias -> why the last fetch gave nothing new
         self._fetched = 0.0
 
     def on_board(self, url: str) -> bool:
         return any(url.startswith(board + "/peer/") for _, board in self._boards)
 
-    def _fetch(self, board: str, token: str) -> dict[str, dict]:
+    def _fetch(self, board: str, token: str) -> tuple[dict[str, dict], dict[str, dict]]:
         # board is http(s)-only (filtered in __init__); parse errors are caught in peers()
         req = urllib.request.Request(board + "/.well-known/agent.json",  # noqa: S310  # nosec B310
                                      headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
@@ -72,6 +74,7 @@ class GwPeers:
         origin = url_origin(board)
         prefix = f"gw/{origin[1]}-{origin[2]}/"  # board host-port keeps names unique across boards
         out: dict[str, dict] = {}
+        meta: dict[str, dict] = {}
         for p in (data.get("peers") if isinstance(data, dict) else None) or []:
             if not isinstance(p, dict):
                 continue
@@ -90,7 +93,9 @@ class GwPeers:
             out[prefix + name] = {"url": f"{board}/peer/{name}/",
                                  "auth": {"type": "bearer", "token": token},
                                  "capabilities": _skill_names(p.get("skills"))}
-        return out
+            # Missing "healthy" (older boards) counts as healthy: hide only what the board flags.
+            meta[prefix + name] = {"healthy": p.get("healthy") is not False, "channel": bool(p.get("channel"))}
+        return out, meta
 
     def peers(self) -> dict[str, dict]:
         with self._lock:  # held across the fetch: concurrent callers wait instead of refetching
@@ -98,17 +103,54 @@ class GwPeers:
                 for alias, board in self._boards:
                     token = load_caller_token(alias, board, self._self)
                     if not token:
-                        self._by_board.pop(alias, None)
+                        self._drop_board(alias)
                         self._errors[alias] = "no caller token stored (not registered yet)"
                         continue
                     try:
-                        self._by_board[alias] = self._fetch(board, token)
+                        old = self._by_board.get(alias, {})
+                        self._by_board[alias], meta = self._fetch(board, token)
+                        for name in old.keys() - self._by_board[alias].keys():
+                            self._meta.pop(name, None)
+                        self._meta.update(meta)
                         self._errors.pop(alias, None)
                     except Exception as exc:  # keep the last good listing for this board
                         self._errors[alias] = f"directory fetch failed: {exc}"
                         logger.warning("a2a-switchboard[%s]: directory fetch failed: %s", alias, exc)
                 self._fetched = time.monotonic()
-            return self._merged()
+            merged = self._merged()
+            if self._hide_unhealthy:
+                merged = {n: e for n, e in merged.items() if self._healthy(n)}
+            return merged
+
+    def _drop_board(self, alias: str) -> None:
+        """Caller holds self._lock."""
+        for name in self._by_board.pop(alias, {}):
+            self._meta.pop(name, None)
+
+    def _healthy(self, name: str) -> bool:
+        """Caller holds self._lock."""
+        return self._meta.get(name, {}).get("healthy", True)
+
+    def peer_lines(self) -> list[str]:
+        """/switchboard peers: every directory peer with health, route and capabilities
+        (refetches when the cache is stale, like an a2a call would)."""
+        self.peers()
+        with self._lock:
+            merged = self._merged()
+            meta = dict(self._meta)
+        if not merged:
+            return ["No gw/* peers (see /switchboard for directory errors)."]
+        lines = []
+        for name in sorted(merged):
+            m = meta.get(name, {})
+            health = "healthy" if m.get("healthy", True) else "UNHEALTHY"
+            if self._hide_unhealthy and health == "UNHEALTHY":
+                health += " (hidden from a2a tools)"
+            route = "channel" if m.get("channel") else "direct"
+            caps = merged[name].get("capabilities") or []
+            shown = ", ".join(caps[:8]) + (f", … (+{len(caps) - 8})" if len(caps) > 8 else "")
+            lines.append(f"  {name}  {health} · {route}" + (f" · {shown}" if shown else ""))
+        return [f"gw peers: {len(merged)}", *lines]
 
     def refresh(self) -> dict[str, dict]:
         """/switchboard refresh: refetch the directory now, ignoring the TTL."""
@@ -122,9 +164,11 @@ class GwPeers:
             merged = self._merged()
             errors = dict(self._errors)
             age = time.monotonic() - self._fetched if self._fetched else None
+            unhealthy = {n for n in merged if not self._healthy(n)}
         when = f"fetched {int(age)}s ago" if age is not None else "not fetched yet"
+        hidden = " (hidden from a2a tools)" if self._hide_unhealthy else ""
         lines = [f"gw peers: {len(merged)} ({when})"]
-        lines += [f"  {name}" for name in sorted(merged)]
+        lines += [f"  {name}" + (f"  UNHEALTHY{hidden}" if name in unhealthy else "") for name in sorted(merged)]
         lines += [f"  [{alias}] {err}" for alias, err in errors.items()]
         return lines
 

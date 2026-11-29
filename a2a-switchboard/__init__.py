@@ -58,7 +58,7 @@ def _settings(ctx: Any) -> dict[str, Any]:
     cfg: dict[str, Any] = {}
     for key in ("gateways", "peer_name", "public_url", "heartbeat_sec",
                 "idle_timeout_sec", "gateway_only", "local_port",
-                "ensure_channel_on"):
+                "ensure_channel_on", "hide_unhealthy"):
         try:
             v = ctx.get_config(key)
         except Exception:
@@ -236,6 +236,8 @@ class _Runtime:
             chan_state = "on" if chan is not None and chan.is_running else "off"
             ct = "stored" if c.caller_token() else "none"
             lines.append(f"  {c.board_name}  {c.url}  {state} · channel {chan_state} · caller token {ct}")
+            if chan is not None:
+                lines.append(f"    channel: {chan.status_text()}")
         return lines
 
     def _start_heartbeat(self, cfg: dict[str, Any]) -> None:
@@ -360,7 +362,7 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     boards = [(str(g["name"]).strip(), str(g["url"]).strip())
               for g in gateways if isinstance(g, dict) and g.get("name") and g.get("url")]
     peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
-    gw = GwPeers(boards, peer_name)
+    gw = GwPeers(boards, peer_name, hide_unhealthy=cfg.get("hide_unhealthy") is True)
 
     def _on_pre_tool_call(tool_name: str = "", **_: Any) -> None:
         if str(tool_name).startswith("a2a_"):
@@ -374,12 +376,12 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     return gw
 
 
-_USAGE = "Usage: /switchboard [refresh|register]"
+_USAGE = "Usage: /switchboard [refresh|register|peers]"
 
 
 def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
     """/switchboard: status · refresh: refetch the peer directory · register: re-run
-    registration now (clears a 403/409 halt)."""
+    registration now (clears a 403/409 halt) · peers: gw/* peers with health."""
     peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
     why_idle = ("gateway_only=true" if cfg.get("gateway_only", True)
                 else "startup has not run here yet")
@@ -391,6 +393,10 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
                 return "gw/* peers are disabled on this Hermes (see log)."
             gw.refresh()
             return "\n".join(["Peer directory refreshed.", *gw.status_lines()])
+        if sub == "peers":
+            if gw is None:
+                return "gw/* peers are disabled on this Hermes (see log)."
+            return "\n".join(gw.peer_lines())
         if sub == "register":
             if not _runtime._started:
                 return (f"Registration does not run in this process ({why_idle}). "
@@ -421,8 +427,9 @@ def register(ctx) -> None:
     gw = _register_gw_peers(ctx, cfg)
     ctx.register_command("switchboard", _switchboard_command(gw, cfg),
                          description="Switchboard status; refresh = refetch peer directory; "
-                                     "register = re-run registration now (clears a halt)",
-                         args_hint="[refresh|register]")
+                                     "register = re-run registration now (clears a halt); "
+                                     "peers = gw/* peers with health",
+                         args_hint="[refresh|register|peers]")
     # Defer to a worker thread: register() runs inside plugin discovery and
     # must never block process startup on network I/O.
     threading.Thread(
