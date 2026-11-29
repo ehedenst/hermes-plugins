@@ -204,6 +204,32 @@ hermes gateway restart
 5. **Board routing log** (operator-side, `data/routing.jsonl`) — your calls
    show `src: hermes-macbook-m1`, not a bootstrap class.
 
+6. **gw/\* peers** — in a chat, `a2a_list` shows every accepted directory
+   peer as `gw/<name>` (yourself excluded); `a2a_call agent=gw/<name>` and
+   `a2a_orchestrate` (matched on the peer's skills) route through the board.
+
+## gw/\* peers in the a2a toolset
+
+On session start or the first `a2a_*` tool call, the plugin swaps three
+functions in Hermes' a2a tools module (`gw_peers.py`):
+
+- `_configured_peers()` — your `a2a_agents` merged over the gw/\* directory
+  entries (explicit entries win). Each gw/\* entry authenticates with the
+  board's stored caller token, so the routing log shows your name. Directory
+  is refetched at most every 60 s; a failed fetch keeps the last listing.
+- `_rpc_url()` — URLs under `<board>/peer/` stay pinned there, trailing slash
+  included, instead of following the peer card to its direct LAN URL.
+- `_http_json()` — requests under `<board>/peer/` never follow redirects
+  (stock urllib would replay the bearer token to the redirect target).
+
+Directory entries whose URL is off the board origin are ignored, as are
+boards without a stored caller token. Same name on two boards: first
+configured board wins. The a2a tools still only appear when Hermes' own gate
+is met (`a2a_agents`, `A2A_PORT`, or `platforms.a2a.enabled`). Needs
+`plugins.isolation: in_process` (the default).
+
+Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s tests`
+
 ---
 
 ## Operation notes

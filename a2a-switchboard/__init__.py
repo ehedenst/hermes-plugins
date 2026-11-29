@@ -279,12 +279,40 @@ def _maybe_start(ctx: Any, cfg: dict[str, Any]) -> None:
     logger.info("a2a-switchboard: %s", status)
 
 
+def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> None:
+    """Expose directory peers as gw/<name> in the a2a toolset. Runs in every process
+    (not gateway_only): calls use the caller tokens the gateway process persisted."""
+    try:
+        from .gw_peers import GwPeers
+    except Exception as exc:  # older Hermes without NoRedirectHandler etc.
+        logger.warning("a2a-switchboard: gw/* peers disabled: %s", exc)
+        return
+    gateways = cfg.get("gateways") or []
+    if isinstance(gateways, dict):
+        gateways = [gateways]
+    boards = [(str(g["name"]).strip(), str(g["url"]).strip())
+              for g in gateways if isinstance(g, dict) and g.get("name") and g.get("url")]
+    peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
+    gw = GwPeers(boards, peer_name)
+
+    def _on_pre_tool_call(tool_name: str = "", **_: Any) -> None:
+        if str(tool_name).startswith("a2a_"):
+            gw.patch()
+
+    def _on_session_start(**_: Any) -> None:
+        gw.patch()
+
+    ctx.register_hook("pre_tool_call", _on_pre_tool_call)
+    ctx.register_hook("on_session_start", _on_session_start)
+
+
 def register(ctx) -> None:
     """PluginManager entry point."""
     cfg = _settings(ctx)
     if not cfg.get("gateways"):
         logger.info("a2a-switchboard: no settings.gateways configured — inactive")
         return
+    _register_gw_peers(ctx, cfg)
     # Defer to a worker thread: register() runs inside plugin discovery and
     # must never block process startup on network I/O.
     threading.Thread(

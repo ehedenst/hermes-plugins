@@ -1,0 +1,145 @@
+"""Expose switchboard directory peers as ``gw/<name>`` in Hermes' built-in a2a toolset.
+
+Swaps functions in the loaded a2a tools module (``plugins/platforms/a2a/tools.py``):
+
+  _configured_peers()  a2a_agents merged over the gw/* directory entries (explicit entries win).
+                       Each gw/* entry authenticates with this board's caller_token, so the
+                       routing log attributes calls to our peer name, not the bootstrap token.
+  _rpc_url()           URLs under <switchboard>/peer/ stay pinned there (trailing slash kept);
+                       the stock version follows the peer's Agent Card to its direct LAN URL
+                       and would send the switchboard token there.
+  _http_json()         requests under <switchboard>/peer/ never follow redirects (urllib
+                       would replay Authorization to wherever a 3xx points).
+
+Directory entries whose URL is not on the switchboard origin are ignored.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from typing import Any
+
+from hermes_cli.urllib_security import NoRedirectHandler, url_origin
+
+from .switchboard_client import load_caller_token
+
+logger = logging.getLogger(__name__)
+
+_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_TTL = 60.0  # s between directory refreshes
+_TIMEOUT = 5  # s per directory fetch
+_MARK = "_a2a_switchboard_patched"
+_opener = urllib.request.build_opener(NoRedirectHandler)
+
+
+def _skill_names(skills: Any) -> list[str]:
+    """Directory skills (plain names or A2A skill dicts) -> capability strings for a2a_orchestrate."""
+    out = []
+    for s in skills if isinstance(skills, list) else []:
+        n = s if isinstance(s, str) else (s.get("id") or s.get("name")) if isinstance(s, dict) else None
+        if n:
+            out.append(str(n))
+    return out
+
+
+class GwPeers:
+    def __init__(self, boards: list[tuple[str, str]], self_name: str) -> None:
+        # config order = precedence; http(s) only, so a2a traffic can never be sent to file:/custom schemes
+        self._boards = [(alias, url.rstrip("/")) for alias, url in boards
+                        if urllib.parse.urlparse(url).scheme in ("http", "https")]
+        self._self = self_name
+        self._lock = threading.Lock()
+        self._by_board: dict[str, dict[str, dict]] = {}
+        self._fetched = 0.0
+
+    def on_board(self, url: str) -> bool:
+        return any(url.startswith(board + "/peer/") for _, board in self._boards)
+
+    def _fetch(self, board: str, token: str) -> dict[str, dict]:
+        # board is http(s)-only (filtered in __init__); parse errors are caught in peers()
+        req = urllib.request.Request(board + "/.well-known/agent.json",  # noqa: S310  # nosec B310
+                                     headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+        with _opener.open(req, timeout=_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        origin = url_origin(board)
+        out: dict[str, dict] = {}
+        for p in (data.get("peers") if isinstance(data, dict) else None) or []:
+            if not isinstance(p, dict):
+                continue
+            name, rel = str(p.get("name") or ""), str(p.get("url") or "")
+            # "." / ".." pass the charset but would escape /peer/ — refuse them.
+            if not _NAME.match(name) or not name.strip(".") or name == self._self or not rel:
+                continue
+            try:
+                same_origin = url_origin(urllib.parse.urljoin(board + "/", rel)) == origin
+            except ValueError:
+                same_origin = False
+            if not same_origin:
+                logger.warning("a2a-switchboard: ignoring directory peer %r: url %r is off the switchboard origin",
+                               name, rel)
+                continue
+            out[f"gw/{name}"] = {"url": f"{board}/peer/{name}/",
+                                 "auth": {"type": "bearer", "token": token},
+                                 "capabilities": _skill_names(p.get("skills"))}
+        return out
+
+    def peers(self) -> dict[str, dict]:
+        with self._lock:  # held across the fetch: concurrent callers wait instead of refetching
+            if not self._fetched or time.monotonic() - self._fetched >= _TTL:
+                for alias, board in self._boards:
+                    token = load_caller_token(alias)
+                    if not token:
+                        self._by_board.pop(alias, None)
+                        continue
+                    try:
+                        self._by_board[alias] = self._fetch(board, token)
+                    except Exception as exc:  # keep the last good listing for this board
+                        logger.warning("a2a-switchboard[%s]: directory fetch failed: %s", alias, exc)
+                self._fetched = time.monotonic()
+            merged: dict[str, dict] = {}
+            for alias, _ in self._boards:  # same name on two boards: first configured board wins
+                for name, entry in self._by_board.get(alias, {}).items():
+                    merged.setdefault(name, entry)
+            return merged
+
+    def patch(self) -> None:
+        """Swap the functions in every loaded a2a tools module (idempotent)."""
+        for name, mod in list(sys.modules.items()):
+            try:
+                if (not name.endswith(".tools") or getattr(mod, _MARK, False)
+                        or "a2a_call" not in (getattr(mod, "_TOOLS", None) or {})
+                        or not all(callable(getattr(mod, f, None))
+                                   for f in ("_configured_peers", "_rpc_url", "_http_json"))):
+                    continue
+            except Exception as exc:  # lazy/proxy modules can raise on attribute access
+                logger.debug("a2a-switchboard: skipped module %s: %s", name, exc)
+                continue
+            self._patch_module(mod)
+            logger.info("a2a-switchboard: gw/* peers wired into %s", name)
+
+    def _patch_module(self, mod: Any) -> None:
+        orig_peers, orig_rpc, orig_http = mod._configured_peers, mod._rpc_url, mod._http_json
+
+        def _configured_peers() -> dict:
+            return {**self.peers(), **(orig_peers() or {})}
+
+        def _rpc_url(base_url: str, card: Any) -> str:
+            return base_url if self.on_board(base_url) else orig_rpc(base_url, card)
+
+        def _http_json(url: str, headers: dict, timeout: int, method: str, data: Any = None) -> dict:
+            if not self.on_board(url):
+                return orig_http(url, headers, timeout, method, data)
+            # on_board() => http(s) board URL. Errors propagate like the stock _http_json.
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310  # nosec B310
+            with _opener.open(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        mod._configured_peers, mod._rpc_url, mod._http_json = _configured_peers, _rpc_url, _http_json
+        setattr(mod, _MARK, True)
