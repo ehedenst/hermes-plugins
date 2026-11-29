@@ -248,17 +248,31 @@ Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s 
   and channels run only in the long-lived gateway/web process.
 - **Heartbeats** re-announce your skill list (from `~/.hermes/skills/`) so
   the board directory stays current.
+- **Halt**: a `403` (revoked) or `409` (name owned by another identity) on
+  `/register` halts that board: heartbeats stop until you fix the cause and
+  run `/switchboard register`.
 - **Upgrading**: `hermes plugins update a2a-switchboard` (or re-run
   `install_plugins.py a2a-switchboard --refresh`), then
   `hermes gateway restart`.
+
+## Slash commands
+
+| Command | Does |
+|---|---|
+| `/switchboard` | Status: per board registered / not registered / HALTED, reverse channel on/off, caller token stored; cached gw/\* peers and directory errors |
+| `/switchboard refresh` | Refetch the peer directory now (ignores the 60 s cache) |
+| `/switchboard register` | Re-run registration on every board now and reopen channels; clears a halt |
+
+Registration state lives in the gateway process, so with `gateway_only: true`
+run `register` from a gateway chat; a CLI session says so instead.
 
 ## Troubleshooting
 
 | Symptom | Cause → fix |
 |---|---|
 | `POST /register → 401 invalid or missing gateway token` | Board rotated/re-set its tokens. Take the new gateway/bootstrap token from the board, update `A2A_SWITCHBOARD_TOKENS`, restart. |
-| `PATCH /register → 409 peer registered by another identity` | The board entry belongs to a different caller token (re-registered by someone else, or your store was deleted). Ask the board admin to DELETE the entry, clear the alias from the caller store, restart. |
-| `PATCH → 403` | Your peer was revoked on that board — admin action required; do **not** re-register (the plugin won't). |
+| `PATCH /register → 409 peer registered by another identity` | The board entry belongs to a different caller token (re-registered by someone else, or your store was deleted). Ask the board admin to DELETE the entry, clear the alias from the caller store, then `/switchboard register` (or restart). |
+| `PATCH → 403` | Your peer was revoked on that board — the board is halted until an admin restores you; then `/switchboard register`. |
 | Directory shows you but `healthy: false` | You are direct-registered (no channel) and the board cannot reach `public_url`. Fix or empty `public_url` so the reverse channel is authoritative. |
 | Board UI shows "Reverse channel: direct" | No live channel at that moment (channel down, or the start thread died on an unreachable board — fixed: failures are contained and the heartbeat revives dead channels). Check the gateway log for `channel connected`. |
 | Channel connects but requests hang | Is the local A2A server up (`curl http://127.0.0.1:9900/health`)? Does its token list accept `A2A_SWITCHBOARD_UPSTREAM_TOKEN`? |

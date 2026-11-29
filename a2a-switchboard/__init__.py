@@ -86,6 +86,9 @@ class _Runtime:
         self._channels: dict[str, Any] = {}
         self._clients: list[Any] = []
         self._started = False
+        self._local_port = 9900
+        self._ensure_on: Any = True
+        self._channel_cls: Any = None
 
     def start(self, cfg: dict[str, Any]) -> str:
         from .switchboard_client import (
@@ -124,12 +127,14 @@ class _Runtime:
         # ensure_channel_on (default true): the reverse channel IS the point
         # of the plugin — keep it open even when the board could reach us
         # directly at public_url. false opts a board back into direct-only.
-        ensure_on = cfg.get("ensure_channel_on", True)
+        self._ensure_on = cfg.get("ensure_channel_on", True)
+        self._local_port = local_port
         try:
             from .channel_client import ChannelClient
         except Exception:
             import channel_client as ccmod  # hyphen-named dir: fallback import
             ChannelClient = ccmod.ChannelClient
+        self._channel_cls = ChannelClient
 
         started: list[str] = []
         notes: list[str] = []
@@ -164,30 +169,77 @@ class _Runtime:
             with self._lock:
                 self._clients.append(client)
 
-            # A board is worth a channel when it accepted us OR we hold a
-            # stored caller token (entry already accepted earlier).
-            if ok or load_caller_token(alias):
-                if ensure_on is False:
-                    notes.append(f"{alias}: ensure_channel_on=false — direct only, no reverse channel")
-                    continue
-                chan = ChannelClient(
-                    board_url=url,
-                    peer_name=peer_name,
-                    token=load_caller_token(alias) or token,
-                    local_port=local_port,
-                    local_auth_token=upstream or None,
-                )
-                chan.start()
-                with self._lock:
-                    self._channels[alias] = chan
-                started.append(alias)
+            note = self._sync_channel(client, ok)
+            if note:
+                notes.append(note)
             else:
-                notes.append(f"{alias}: registration failed (pending/rejected?)")
+                started.append(alias)
 
         parts = [f"channels on: {', '.join(startled) if (startled := started) else 'none'}"]
         parts += [f"[{n}]" for n in notes]
         self._start_heartbeat(cfg)
         return "; ".join(parts)
+
+    def _sync_channel(self, client: Any, ok: bool) -> str:
+        """Open (or reopen) the reverse channel for a board that accepted us.
+        Returns '' when the channel is on, else a note saying why not."""
+        from .switchboard_client import load_caller_token
+
+        alias = client.board_name
+        if client.halted:
+            return f"{alias}: halted — {client.halted}"
+        # A board is worth a channel when it accepted us OR we hold a
+        # stored caller token (entry already accepted earlier).
+        if not (ok or load_caller_token(alias)):
+            return f"{alias}: registration failed (pending/rejected?)"
+        if self._ensure_on is False:
+            return f"{alias}: ensure_channel_on=false — direct only, no reverse channel"
+        token = load_caller_token(alias) or client.token
+        with self._lock:
+            chan = self._channels.get(alias)
+        if chan is not None and chan._token != token:  # re-registration minted a new caller token
+            chan.stop()
+            chan = None
+        if chan is None:
+            chan = self._channel_cls(
+                board_url=client.url,
+                peer_name=client.peer_name,
+                token=token,
+                local_port=self._local_port,
+                local_auth_token=client.upstream_token or None,
+            )
+            with self._lock:
+                self._channels[alias] = chan
+        if not chan.is_running:
+            chan.start()
+        return ""
+
+    def register_now(self) -> list[str]:
+        """/switchboard register: force a registration on every board, clearing any halt."""
+        with self._lock:
+            clients = list(self._clients)
+        lines = []
+        for client in clients:
+            ok = client.register(force=True)
+            note = self._sync_channel(client, ok)
+            lines.append(note or f"{client.board_name}: registered, reverse channel on")
+        return lines
+
+    def status_lines(self) -> list[str]:
+        from .switchboard_client import load_caller_token
+
+        with self._lock:
+            clients = list(self._clients)
+            channels = dict(self._channels)
+        lines = []
+        for c in clients:
+            state = (f"HALTED ({c.halted})" if c.halted
+                     else "registered" if c._registered else "not registered")
+            chan = channels.get(c.board_name)
+            chan_state = "on" if chan is not None and chan.is_running else "off"
+            ct = "stored" if load_caller_token(c.board_name) else "none"
+            lines.append(f"  {c.board_name}  {c.url}  {state} · channel {chan_state} · caller token {ct}")
+        return lines
 
     def _start_heartbeat(self, cfg: dict[str, Any]) -> None:
         """Background loop re-PATCHing each board every heartbeat_sec so
@@ -279,14 +331,14 @@ def _maybe_start(ctx: Any, cfg: dict[str, Any]) -> None:
     logger.info("a2a-switchboard: %s", status)
 
 
-def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> None:
+def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     """Expose directory peers as gw/<name> in the a2a toolset. Runs in every process
     (not gateway_only): calls use the caller tokens the gateway process persisted."""
     try:
         from .gw_peers import GwPeers
     except Exception as exc:  # older Hermes without NoRedirectHandler etc.
         logger.warning("a2a-switchboard: gw/* peers disabled: %s", exc)
-        return
+        return None
     gateways = cfg.get("gateways") or []
     if isinstance(gateways, dict):
         gateways = [gateways]
@@ -304,6 +356,43 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> None:
 
     ctx.register_hook("pre_tool_call", _on_pre_tool_call)
     ctx.register_hook("on_session_start", _on_session_start)
+    return gw
+
+
+_USAGE = "Usage: /switchboard [refresh|register]"
+
+
+def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
+    """/switchboard: status · refresh: refetch the peer directory · register: re-run
+    registration now (clears a 403/409 halt)."""
+    peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
+
+    def handler(raw_args: str = "") -> str:
+        sub = (raw_args or "").strip().lower()
+        if sub == "refresh":
+            if gw is None:
+                return "gw/* peers are disabled on this Hermes (see log)."
+            gw.refresh()
+            return "\n".join(["Peer directory refreshed.", *gw.status_lines()])
+        if sub == "register":
+            if not _runtime._started:
+                return ("Registration does not run in this process (gateway_only=true). "
+                        "Run /switchboard register from a gateway chat, or `hermes gateway restart`.")
+            lines = _runtime.register_now()
+            return "\n".join(["Registration re-run:", *(f"  {ln}" for ln in lines)]
+                             if lines else ["No boards yet (startup still running?)."])
+        if sub:
+            return _USAGE
+        lines = [f"a2a-switchboard: peer {peer_name!r}"]
+        if _runtime._started:
+            lines += ["boards:", *(_runtime.status_lines() or ["  (startup still running)"])]
+        else:
+            lines.append("boards: registration not running in this process (gateway_only=true)")
+        if gw is not None:
+            lines += gw.status_lines()
+        return "\n".join(lines)
+
+    return handler
 
 
 def register(ctx) -> None:
@@ -312,7 +401,11 @@ def register(ctx) -> None:
     if not cfg.get("gateways"):
         logger.info("a2a-switchboard: no settings.gateways configured — inactive")
         return
-    _register_gw_peers(ctx, cfg)
+    gw = _register_gw_peers(ctx, cfg)
+    ctx.register_command("switchboard", _switchboard_command(gw, cfg),
+                         description="Switchboard status; refresh = refetch peer directory; "
+                                     "register = re-run registration now (clears a halt)",
+                         args_hint="[refresh|register]")
     # Defer to a worker thread: register() runs inside plugin discovery and
     # must never block process startup on network I/O.
     threading.Thread(

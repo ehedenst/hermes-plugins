@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -12,6 +13,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
+HOME = tempfile.TemporaryDirectory()  # caller-token store for every test; removed at exit
+os.environ["HERMES_HOME"] = HOME.name
 PLUGIN = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("a2a_sb_test", PLUGIN / "__init__.py",
                                               submodule_search_locations=[str(PLUGIN)])
@@ -63,15 +66,11 @@ class GwPeersTest(unittest.TestCase):
         cls.srv = HTTPServer(("127.0.0.1", 0), Board)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.board = f"http://127.0.0.1:{cls.srv.server_port}"
-        cls.home = tempfile.TemporaryDirectory()
-        import os
-        os.environ["HERMES_HOME"] = cls.home.name
         switchboard_client.store_caller_token("fleet", "ct_fleet")
 
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
-        cls.home.cleanup()
 
     def setUp(self):
         SEEN.clear()
@@ -120,6 +119,60 @@ class GwPeersTest(unittest.TestCase):
         fn = self.mod._configured_peers
         self.gw.patch()
         self.assertIs(self.mod._configured_peers, fn)
+
+
+    def test_switchboard_command(self):
+        cmd = pkg._switchboard_command(self.gw, {"peer_name": "me"})
+        self.assertIn("not fetched yet", cmd(""))
+        out = cmd("refresh")
+        self.assertIn(self.gwname + "alice", out)
+        self.assertIn(self.gwname + "alice", cmd(""))
+        self.assertIn("gateway_only", cmd("register"))  # runtime not started in this process
+        self.assertEqual(cmd("bogus"), pkg._USAGE)
+
+
+class HaltTest(unittest.TestCase):
+    def test_halt_until_forced(self):
+        calls = []
+        c = switchboard_client.GatewayClient(board_name="nohome", url="http://127.0.0.1:1",
+                                             token="agw_x", peer_name="me")  # noqa: S106 - fixture
+        c._request = lambda *a: (calls.append(a[0]), (409, {"detail": "name taken"}))[1]
+        self.assertFalse(c.register(force=True))
+        self.assertIn("409", c.halted)
+        self.assertFalse(c.register())  # heartbeat: halted, no request
+        self.assertEqual(len(calls), 1)
+        c._request = lambda *a: (calls.append(a[0]), (200, {"state": "accepted"}))[1]
+        self.assertTrue(c.register(force=True))  # /switchboard register clears the halt
+        self.assertEqual(c.halted, "")
+
+
+class RuntimeTest(unittest.TestCase):
+    def test_register_now_and_status(self):
+        class Chan:
+            def __init__(self, **kw):
+                self._token, self.is_running = kw["token"], False
+
+            def start(self):
+                self.is_running = True
+
+            def stop(self):
+                self.is_running = False
+
+        client = switchboard_client.GatewayClient(board_name="rt", url="http://127.0.0.1:1",
+                                                  token="agw_rt", peer_name="me")  # noqa: S106 - fixture
+        client._request = lambda *a: (409, {"detail": "name taken"})
+        rt = pkg._Runtime()
+        rt._channel_cls, rt._clients = Chan, [client]
+        self.assertIn("halted", rt.register_now()[0])
+        self.assertIn("HALTED", rt.status_lines()[0])
+        client._request = lambda *a: (200, {"state": "accepted"})
+        self.assertEqual(rt.register_now(), ["rt: registered, reverse channel on"])
+        self.assertIn("registered · channel on", rt.status_lines()[0])
+        old = rt._channels["rt"]
+        switchboard_client.store_caller_token("rt", "ct_new")  # re-registration minted a new token
+        rt.register_now()
+        self.assertFalse(old.is_running)
+        self.assertEqual(rt._channels["rt"]._token, "ct_new")
 
 
 if __name__ == "__main__":

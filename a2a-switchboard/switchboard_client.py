@@ -118,6 +118,9 @@ class GatewayClient:
         self._post_only = False
         self._last_beat = 0.0
         self._registered = False
+        # Non-empty after 403 (revoked) / 409 (name owned by another identity): heartbeats
+        # stop until a forced register (/switchboard register) clears it.
+        self.halted = ""
 
     # ── wire helpers ─────────────────────────────────────────────────────
 
@@ -163,6 +166,11 @@ class GatewayClient:
         """
         import time
 
+        if self.halted:
+            if not force:
+                return False
+            self.halted = ""
+
         now = time.monotonic()
         if self._registered and not force and (now - self._last_beat) < HEARTBEAT_MIN_INTERVAL:
             return True
@@ -185,12 +193,7 @@ class GatewayClient:
                     self._post_only = True  # old board, stick to POST
                 elif code in (403, 409):
                     # revoked / another identity owns the name — do NOT retry
-                    logger.error(
-                        "a2a-switchboard[%s]: PATCH /register → %s (%s); NOT re-registering",
-                        self.board_name, code,
-                        (body or {}).get("status") or (body or {}).get("detail") or "denied",
-                    )
-                    self._last_beat = now
+                    self._halt("PATCH", code, body)
                     return False
 
         return self._register_post()
@@ -228,6 +231,9 @@ class GatewayClient:
             body["upstream_token"] = self.upstream_token
 
         code, resp = self._request("POST", "/register", body, self.token)
+        if code in (403, 409):
+            self._halt("POST", code, resp)
+            return False
         if code not in (200, 201):
             logger.warning(
                 "a2a-switchboard[%s]: POST /register → %s %s",
@@ -248,6 +254,13 @@ class GatewayClient:
             ", caller_token minted" if minted else "",
         )
         return resp.get("state") in ("accepted", "updated", "registered")
+
+    def _halt(self, method: str, code: int, body: dict | None) -> None:
+        detail = (body or {}).get("status") or (body or {}).get("detail") or "denied"
+        self.halted = f"{method} /register → {code} ({detail})"
+        self._registered = False
+        logger.error("a2a-switchboard[%s]: %s; NOT re-registering until /switchboard register",
+                     self.board_name, self.halted)
 
     def deregister(self) -> None:
         bearer = load_caller_token(self.board_name) or self.token

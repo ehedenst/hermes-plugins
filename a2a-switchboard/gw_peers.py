@@ -57,6 +57,7 @@ class GwPeers:
         self._self = self_name
         self._lock = threading.Lock()
         self._by_board: dict[str, dict[str, dict]] = {}
+        self._errors: dict[str, str] = {}  # alias -> why the last fetch gave nothing new
         self._fetched = 0.0
 
     def on_board(self, url: str) -> bool:
@@ -98,17 +99,42 @@ class GwPeers:
                     token = load_caller_token(alias)
                     if not token:
                         self._by_board.pop(alias, None)
+                        self._errors[alias] = "no caller token stored (not registered yet)"
                         continue
                     try:
                         self._by_board[alias] = self._fetch(board, token)
+                        self._errors.pop(alias, None)
                     except Exception as exc:  # keep the last good listing for this board
+                        self._errors[alias] = f"directory fetch failed: {exc}"
                         logger.warning("a2a-switchboard[%s]: directory fetch failed: %s", alias, exc)
                 self._fetched = time.monotonic()
-            merged: dict[str, dict] = {}
-            for alias, _ in self._boards:  # same board listed twice: first configured alias wins
-                for name, entry in self._by_board.get(alias, {}).items():
-                    merged.setdefault(name, entry)
-            return merged
+            return self._merged()
+
+    def refresh(self) -> dict[str, dict]:
+        """/switchboard refresh: refetch the directory now, ignoring the TTL."""
+        with self._lock:
+            self._fetched = 0.0
+        return self.peers()
+
+    def status_lines(self) -> list[str]:
+        """Cached view for /switchboard (no network)."""
+        with self._lock:
+            merged = self._merged()
+            errors = dict(self._errors)
+            age = time.monotonic() - self._fetched if self._fetched else None
+        when = f"fetched {int(age)}s ago" if age is not None else "not fetched yet"
+        lines = [f"gw peers: {len(merged)} ({when})"]
+        lines += [f"  {name}" for name in sorted(merged)]
+        lines += [f"  [{alias}] {err}" for alias, err in errors.items()]
+        return lines
+
+    def _merged(self) -> dict[str, dict]:
+        """Caller holds self._lock."""
+        merged: dict[str, dict] = {}
+        for alias, _ in self._boards:  # same board listed twice: first configured alias wins
+            for name, entry in self._by_board.get(alias, {}).items():
+                merged.setdefault(name, entry)
+        return merged
 
     def patch(self) -> None:
         """Swap the functions in every loaded a2a tools module (idempotent)."""
