@@ -48,6 +48,17 @@ class DirectoryHealthTest(unittest.TestCase):
         self.assertIn("No gw/* peers", pkg._switchboard_command(gw_peers.GwPeers([], "me"), {})("peers"))
 
 
+class GatewayDetectTest(unittest.TestCase):
+    def test_waits_for_late_gateway_marker(self):
+        import os
+        import threading
+        os.environ.pop("_HERMES_GATEWAY", None)
+        self.assertFalse(pkg._wait_for_gateway(timeout=0.05, step=0.01))  # plain process: gives up
+        self.addCleanup(os.environ.pop, "_HERMES_GATEWAY", None)
+        threading.Timer(0.1, os.environ.__setitem__, ("_HERMES_GATEWAY", "1")).start()
+        self.assertTrue(pkg._wait_for_gateway(timeout=5, step=0.01))  # gateway.run imported later
+
+
 class ChannelStatusTest(unittest.TestCase):
     def _chan(self, port):
         chan = channel_client.ChannelClient(board_url="http://board.lan:9920", peer_name="p1",

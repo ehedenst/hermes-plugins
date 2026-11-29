@@ -30,7 +30,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 import threading
+import time
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -70,12 +72,23 @@ def _settings(ctx: Any) -> dict[str, Any]:
 
 def _in_gatewayish_process() -> bool:
     """True in the long-lived server processes (gateway / web / desktop)."""
-    if os.environ.get("_HERMES_GATEWAY") == "1":
+    if os.environ.get("_HERMES_GATEWAY") == "1" or os.environ.get("HERMES_WEB_SERVER"):
         return True
-    # The dashboard/web server imports hermes_cli.web_server.
-    return "hermes_cli.web_server" in os.environ.get("_HERMES_LOADED_MODULES", "") or bool(
-        os.environ.get("HERMES_WEB_SERVER")
-    )
+    return "gateway.run" in sys.modules or "hermes_cli.web_server" in sys.modules
+
+
+# Plugins load before `hermes gateway run` imports gateway.run (which sets _HERMES_GATEWAY),
+# so a fresh gateway looks like a CLI at register() time. Wait for it to show up.
+_GATEWAY_WAIT_SEC = 60.0
+
+
+def _wait_for_gateway(timeout: float = _GATEWAY_WAIT_SEC, step: float = 0.5) -> bool:
+    deadline = time.monotonic() + timeout
+    while not _in_gatewayish_process():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(step)
+    return True
 
 
 class _Runtime:
@@ -338,7 +351,7 @@ def _agent_card(peer_name: str) -> Optional[dict]:
 
 
 def _maybe_start(ctx: Any, cfg: dict[str, Any]) -> None:
-    if cfg.get("gateway_only", True) and not _in_gatewayish_process():
+    if cfg.get("gateway_only", True) and not _wait_for_gateway():
         logger.info("a2a-switchboard: gateway_only=true, non-gateway process — skipping")
         return
     if _runtime._started:
