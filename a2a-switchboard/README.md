@@ -244,7 +244,8 @@ Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s 
 - **Token rotation on a board** (board reset, new bootstrap token): put the
   new token in `A2A_SWITCHBOARD_TOKENS`, drop the stale alias from
   `A2A_SWITCHBOARD_CALLER_TOKENS` (or delete it from the store file), and
-  restart. The plugin re-registers and re-mints automatically.
+  run `/switchboard reload` (or restart). The plugin re-registers and re-mints
+  automatically.
 - **Peer lands in *pending***: a gateway-class token was used. An admin
   accepts you on the board's UI; everything else is automatic.
 - **`gateway_only: true`** (default) keeps CLI one-shots fast — registration
@@ -268,16 +269,19 @@ Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s 
 | `/switchboard refresh` | Refetch the peer directory now (ignores the 60 s cache) |
 | `/switchboard register [board]` | Re-run registration now on one board (every board when none is named) and reopen its channel; clears a halt or a deregister |
 | `/switchboard peers` | Every gw/\* peer with health, route (channel/direct) and capabilities; refetches when the cache is stale |
+| `/switchboard reload` | Re-read the plugin settings and the `A2A_SWITCHBOARD_*` tokens (`$HERMES_HOME/.env` first) and apply them without a restart: unchanged boards keep their registration and channel; changed boards are re-registered with a fresh channel; added boards join; removed boards are dropped (their entry stays on the board — deregister first to leave); `heartbeat_sec`, `hide_unhealthy`, `peers_allow` / `expose_peers` take effect at once |
 | `/switchboard deregister [board]` | Leave one board (or all): `DELETE /register`, channel closed, heartbeats stop. `/switchboard register` or a gateway restart rejoins; remove the board from `gateways` to leave for good |
 
 Registration state lives in the gateway process, so with `gateway_only: true`
-run `register` / `deregister` from a gateway chat; a CLI session says so instead.
+run `register` / `deregister` / `reload` from a gateway chat; a CLI session says so instead
+(`reload` there only re-applies the gw/\* peer settings). Changing `gateway_only`
+or the plugin code still needs `hermes gateway restart` / `hermes plugins update`.
 
 ## Troubleshooting
 
 | Symptom | Cause → fix |
 |---|---|
-| `POST /register → 401 invalid or missing gateway token` | Board rotated/re-set its tokens. Take the new gateway/bootstrap token from the board, update `A2A_SWITCHBOARD_TOKENS`, restart. |
+| `POST /register → 401 invalid or missing gateway token` | Board rotated/re-set its tokens. Take the new gateway/bootstrap token from the board, update `A2A_SWITCHBOARD_TOKENS`, then `/switchboard reload` (or restart). |
 | `PATCH /register → 409 peer registered by another identity` | The board entry belongs to a different caller token (re-registered by someone else, or your store was deleted). Ask the board admin to DELETE the entry, clear the alias from the caller store, then `/switchboard register` (or restart). |
 | `PATCH → 403` | Your peer was revoked on that board — the board is halted until an admin restores you; then `/switchboard register`. |
 | Directory shows you but `healthy: false` | You are direct-registered (no channel) and the board cannot reach `public_url`. Fix or empty `public_url` so the reverse channel is authoritative. |

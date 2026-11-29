@@ -81,3 +81,7 @@ Features, see PLAN.md. Fixed along the way:
 - [x] **B16.** A PATCH heartbeat answered 413/422/429/5xx fell through to
   `POST /register`, re-minting with the bootstrap token although the entry
   was fine. Now it reports a `hint:` and retries on the next beat.
+
+## Phase 5 — reload settings (done)
+
+Feature, see PLAN.md. No bugs found.

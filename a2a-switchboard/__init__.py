@@ -91,6 +91,18 @@ def _wait_for_gateway(timeout: float = _GATEWAY_WAIT_SEC, step: float = 0.5) -> 
     return True
 
 
+def _env(key: str) -> str:
+    """A secret/env value, read fresh: Hermes' .env-first lookup (an edited .env wins
+    over the value the process started with; 1Password op:// refs resolve), else os.environ."""
+    try:
+        from hermes_cli.config import get_env_value_prefer_dotenv
+        value = str(get_env_value_prefer_dotenv(key) or "")
+    except Exception:
+        value = ""
+    # An unresolved secret reference is never a token: keep what the process was given.
+    return value if value and not value.lstrip().startswith("op://") else os.environ.get(key, "")
+
+
 def _peer_name(cfg: dict[str, Any]) -> str:
     return str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
 
@@ -113,95 +125,151 @@ class _Runtime:
         self._channel_cls: Any = None
         self._stop = threading.Event()
         self._heartbeat: Optional[threading.Thread] = None
+        self._specs: dict[str, dict[str, Any]] = {}  # alias -> the spec its client was built from
+        self._interval = 60  # heartbeat_sec, re-read on reload
 
-    def start(self, cfg: dict[str, Any]) -> str:
-        from .switchboard_client import (
-            GatewayClient,
-            load_caller_token,
-            store_caller_token,
-        )
+    def _plan(self, cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+        """The boards the settings and tokens ask for, one comparable spec per board
+        (reload diffs them), plus notes for the entries that can't run."""
+        from .switchboard_client import load_caller_token, store_caller_token
 
-        gateways = _gateways(cfg)
-        if not gateways:
-            return "no gateways configured (settings.gateways)"
-
-        tokens = _parse_token_map(
-            os.environ.get("A2A_SWITCHBOARD_TOKENS", ""), "A2A_SWITCHBOARD_TOKENS"
-        )
-        caller_seeds = _parse_token_map(
-            os.environ.get("A2A_SWITCHBOARD_CALLER_TOKENS", ""),
-            "A2A_SWITCHBOARD_CALLER_TOKENS",
-        )
-        upstream = (os.environ.get("A2A_SWITCHBOARD_UPSTREAM_TOKEN", "") or "").strip()
+        tokens = _parse_token_map(_env("A2A_SWITCHBOARD_TOKENS"), "A2A_SWITCHBOARD_TOKENS")
+        caller_seeds = _parse_token_map(_env("A2A_SWITCHBOARD_CALLER_TOKENS"),
+                                        "A2A_SWITCHBOARD_CALLER_TOKENS")
+        upstream = _env("A2A_SWITCHBOARD_UPSTREAM_TOKEN").strip()
         peer_name = _peer_name(cfg)
         public_url = str(cfg.get("public_url") or "").strip()
-
         try:
-            local_port = int(os.environ.get("A2A_PORT") or cfg.get("local_port") or 9900)
+            local_port = int(_env("A2A_PORT") or cfg.get("local_port") or 9900)
         except (TypeError, ValueError):
             local_port = 9900
-
         # ensure_channel_on (default true): the reverse channel IS the point
         # of the plugin — keep it open even when the board could reach us
         # directly at public_url. false opts a board back into direct-only.
-        self._ensure_on = cfg.get("ensure_channel_on", True)
-        self._local_port = local_port
-        try:
-            from .channel_client import ChannelClient
-        except Exception:
-            import channel_client as ccmod  # hyphen-named dir: fallback import
-            ChannelClient = ccmod.ChannelClient
-        self._channel_cls = ChannelClient
+        ensure_on = cfg.get("ensure_channel_on", True) is not False
 
-        started: list[str] = []
+        specs: list[dict[str, Any]] = []
         notes: list[str] = []
-        for gw in gateways:
+        for gw in _gateways(cfg):
             if not isinstance(gw, dict) or not gw.get("name") or not gw.get("url"):
                 notes.append("skipped an invalid gateways[] entry")
                 continue
             alias = str(gw["name"]).strip()
             url = str(gw["url"]).strip().rstrip("/")
-            # Per-gateway public_url override: what THIS board would use to
-            # reach us directly (LAN address for remote boards, loopback for
-            # a board on this host). Falls back to the global public_url.
-            gw_public = str(gw.get("public_url") or public_url)
             # Seed a pre-migrated caller token into the 0600 store so the
             # PATCH-first path finds it uniformly.
             seed = caller_seeds.get(alias)
             if seed and not load_caller_token(alias, url, peer_name):
                 store_caller_token(alias, url, peer_name, seed)
-            token = tokens.get(alias) or seed
-            if not token:
-                token = load_caller_token(alias, url, peer_name)  # PATCH-only path still works with a stored ct
+            # PATCH-only path still works with a stored caller token.
+            token = tokens.get(alias) or seed or load_caller_token(alias, url, peer_name)
             if not token:
                 notes.append(f"{alias}: no token (add name={alias}:token=… to A2A_SWITCHBOARD_TOKENS)")
                 continue
+            specs.append({
+                "alias": alias, "url": url, "token": token, "peer_name": peer_name,
+                "upstream": upstream, "local_port": local_port, "ensure_on": ensure_on,
+                # Per-gateway public_url override: what THIS board would use to reach
+                # us directly. Falls back to the global public_url.
+                "public_url": str(gw.get("public_url") or public_url),
+            })
+        return specs, notes
 
-            client = GatewayClient(
-                board_name=alias,
-                url=url,
-                token=token,
-                peer_name=peer_name,
-                upstream_token=upstream,
-                public_url=gw_public,
-                card=lambda: _agent_card(peer_name),  # rebuilt every beat: new skills propagate
-                local_port=local_port,
-            )
-            client.check()  # names a wrong URL / non-switchboard up front, in log and /switchboard
-            ok = client.register(force=True)
-            with self._lock:
-                self._clients.append(client)
+    def _add(self, spec: dict[str, Any]) -> str:
+        """Register one board and open its channel; '' when the channel is on, else a note."""
+        from .switchboard_client import GatewayClient
 
-            note = self._sync_channel(client, ok)
+        peer_name = spec["peer_name"]
+        client = GatewayClient(
+            board_name=spec["alias"],
+            url=spec["url"],
+            token=spec["token"],
+            peer_name=peer_name,
+            upstream_token=spec["upstream"],
+            public_url=spec["public_url"],
+            card=lambda: _agent_card(peer_name),  # rebuilt every beat: new skills propagate
+            local_port=spec["local_port"],
+        )
+        client.check()  # names a wrong URL / non-switchboard up front, in log and /switchboard
+        ok = client.register(force=True)
+        with self._lock:
+            self._clients.append(client)
+            self._specs[spec["alias"]] = spec
+        return self._sync_channel(client, ok)
+
+    def _drop(self, alias: str) -> None:
+        """Forget one board: close its channel, stop heartbeating it (no DELETE)."""
+        with self._lock:
+            self._clients = [c for c in self._clients if c.board_name != alias]
+            self._specs.pop(alias, None)
+            chan = self._channels.pop(alias, None)
+        if chan is not None:
+            chan.stop()
+
+    def _apply_globals(self, cfg: dict[str, Any], specs: list[dict[str, Any]]) -> None:
+        if specs:
+            self._local_port, self._ensure_on = specs[0]["local_port"], specs[0]["ensure_on"]
+        try:
+            self._interval = max(60, int(cfg.get("heartbeat_sec") or 60))
+        except (TypeError, ValueError):
+            self._interval = 60
+
+    def start(self, cfg: dict[str, Any]) -> str:
+        if not _gateways(cfg):
+            return "no gateways configured (settings.gateways)"
+        if self._channel_cls is None:
+            try:
+                from .channel_client import ChannelClient
+            except Exception:
+                import channel_client as ccmod  # hyphen-named dir: fallback import
+                ChannelClient = ccmod.ChannelClient
+            self._channel_cls = ChannelClient
+
+        specs, notes = self._plan(cfg)
+        self._apply_globals(cfg, specs)
+        started: list[str] = []
+        for spec in specs:
+            note = self._add(spec)
             if note:
                 notes.append(note)
             else:
-                started.append(alias)
+                started.append(spec["alias"])
 
         parts = [f"channels on: {', '.join(started) or 'none'}"]
         parts += [f"[{n}]" for n in notes]
-        self._start_heartbeat(cfg)
+        self._start_heartbeat()
         return "; ".join(parts)
+
+    def reload(self, cfg: dict[str, Any]) -> list[str]:
+        """/switchboard reload: apply changed settings and tokens without a restart. Boards
+        whose spec is unchanged keep their registration and channel untouched; changed ones
+        are rebuilt, removed ones dropped (their board entry stays: deregister first to leave)."""
+        specs, notes = self._plan(cfg)
+        wanted = {s["alias"]: s for s in specs}
+        with self._lock:
+            had = dict(self._specs)
+        old_names = {s["peer_name"] for s in had.values()}
+        lines: list[str] = []
+        for alias in had:
+            if alias not in wanted:
+                self._drop(alias)
+                lines.append(f"{alias}: removed (its entry stays on the board; "
+                             "/switchboard deregister before removing to leave it)")
+        self._apply_globals(cfg, specs)
+        for alias, spec in wanted.items():
+            if had.get(alias) == spec:
+                lines.append(f"{alias}: unchanged")
+                continue
+            if alias in had:
+                self._drop(alias)
+            note = self._add(spec)
+            verb = "reconfigured" if alias in had else "added"
+            lines.append(f"{alias}: {verb} — {note.split(': ', 1)[-1] if note else 'registered, reverse channel on'}")
+        new_names = {s["peer_name"] for s in specs}
+        if old_names and new_names and old_names != new_names:
+            lines.append(f"peer_name changed ({', '.join(sorted(old_names))} → {', '.join(sorted(new_names))}): "
+                         "the old entries stay on their boards until removed there")
+        return lines + notes
 
     def _sync_channel(self, client: Any, ok: bool) -> str:
         """Open (or reopen) the reverse channel for a board that accepted us.
@@ -291,16 +359,12 @@ class _Runtime:
                 lines.append(f"    hint: {c.problem}")
         return lines
 
-    def _start_heartbeat(self, cfg: dict[str, Any]) -> None:
+    def _start_heartbeat(self) -> None:
         """Background loop re-PATCHing each board every heartbeat_sec so
         skill/IP changes propagate (GatewayClient rate-limits internally)."""
-        try:
-            interval = max(60, int(cfg.get("heartbeat_sec") or 60))
-        except (TypeError, ValueError):
-            interval = 60
 
         def _loop() -> None:
-            while not self._stop.wait(interval):
+            while not self._stop.wait(self._interval):
                 with self._lock:
                     clients = list(self._clients)
                     channels = dict(self._channels)
@@ -340,6 +404,7 @@ class _Runtime:
         with self._lock:
             channels, self._channels = self._channels, {}
             self._clients = []
+            self._specs = {}
         for chan in channels.values():
             try:
                 chan.stop()
@@ -465,6 +530,19 @@ def _maybe_start(ctx: Any, cfg: dict[str, Any]) -> None:
     logger.info("a2a-switchboard: %s", status)
 
 
+def _gw_boards(cfg: dict[str, Any]) -> list[tuple]:
+    """Boards whose directory becomes gw/* entries. Per board: expose_peers: false keeps it
+    out; peers_allow: [glob, ...] limits which of its peers appear (default: all)."""
+    boards = []
+    for g in _gateways(cfg):
+        if not (isinstance(g, dict) and g.get("name") and g.get("url")) or g.get("expose_peers") is False:
+            continue
+        allow = g.get("peers_allow") or []
+        boards.append((str(g["name"]).strip(), str(g["url"]).strip(),
+                       {"allow": [allow] if isinstance(allow, str) else list(allow)}))
+    return boards
+
+
 def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     """Expose directory peers as gw/<name> in the a2a toolset. Runs in every process
     (not gateway_only): calls use the caller tokens the gateway process persisted."""
@@ -473,16 +551,7 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     except Exception as exc:  # older Hermes without NoRedirectHandler etc.
         logger.warning("a2a-switchboard: gw/* peers disabled: %s", exc)
         return None
-    # Per board: expose_peers: false keeps its directory out of gw/*; peers_allow: [glob, ...]
-    # limits which of its peers appear (default: all).
-    boards = []
-    for g in _gateways(cfg):
-        if not (isinstance(g, dict) and g.get("name") and g.get("url")) or g.get("expose_peers") is False:
-            continue
-        allow = g.get("peers_allow") or []
-        boards.append((str(g["name"]).strip(), str(g["url"]).strip(),
-                       {"allow": [allow] if isinstance(allow, str) else list(allow)}))
-    gw = GwPeers(boards, _peer_name(cfg), hide_unhealthy=cfg.get("hide_unhealthy") is True)
+    gw = GwPeers(_gw_boards(cfg), _peer_name(cfg), hide_unhealthy=cfg.get("hide_unhealthy") is True)
 
     def _on_pre_tool_call(tool_name: str = "", **_: Any) -> None:
         if str(tool_name).startswith("a2a_"):
@@ -496,19 +565,35 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     return gw
 
 
-_USAGE = "Usage: /switchboard [refresh|register [board]|peers|deregister [board]]"
+_USAGE = "Usage: /switchboard [refresh|register [board]|peers|deregister [board]|reload]"
 
 
-def _switchboard_command(gw: Any, cfg: dict[str, Any]) -> Any:
+def _switchboard_command(gw: Any, cfg: dict[str, Any], ctx: Any = None) -> Any:
     """/switchboard: status · refresh: refetch the peer directory · register: re-run
-    registration now (clears a 403/409 halt) · peers: gw/* peers with health."""
-    peer_name = _peer_name(cfg)
-    why_idle = ("gateway_only=true" if cfg.get("gateway_only", True)
-                else "startup has not run here yet")
+    registration now (clears a 403/409 halt) · peers: gw/* peers with health ·
+    reload: re-read settings and tokens without a restart (needs ctx)."""
+    current = {"cfg": cfg}  # replaced by /switchboard reload
 
     def handler(raw_args: str = "") -> str:
         args = (raw_args or "").split()
         sub = args[0].lower() if args else ""
+        cfg = current["cfg"]
+        peer_name = _peer_name(cfg)
+        why_idle = ("gateway_only=true" if cfg.get("gateway_only", True)
+                    else "startup has not run here yet")
+        if sub == "reload" and len(args) == 1:
+            if ctx is None:
+                return "Reload is not available here."
+            cfg = current["cfg"] = _settings(ctx)
+            lines = ["Settings reloaded."]
+            if gw is not None:
+                gw.configure(_gw_boards(cfg), _peer_name(cfg), hide_unhealthy=cfg.get("hide_unhealthy") is True)
+                lines.append(f"  gw peers: {len(gw._boards)} board(s) exposed; directory refetched on next use")
+            if _runtime._started:
+                lines += [f"  {ln}" for ln in (_runtime.reload(cfg) or ["no boards configured"])]
+            else:
+                lines.append(f"  boards: registration not running in this process ({why_idle})")
+            return "\n".join(lines)
         if sub == "refresh":
             if gw is None:
                 return "gw/* peers are disabled on this Hermes (see log)."
@@ -561,12 +646,13 @@ def register(ctx) -> None:
         threading.Thread(target=_retire_previous, name="a2a-switchboard-retire", daemon=True).start()
         return
     gw = _register_gw_peers(ctx, cfg)
-    ctx.register_command("switchboard", _switchboard_command(gw, cfg),
+    ctx.register_command("switchboard", _switchboard_command(gw, cfg, ctx),
                          description="Switchboard status; refresh = refetch peer directory; "
                                      "register [board] = re-run registration now (clears a halt); "
                                      "peers = gw/* peers with health; "
-                                     "deregister [board] = leave a board",
-                         args_hint="[refresh|register [board]|peers|deregister [board]]")
+                                     "deregister [board] = leave a board; "
+                                     "reload = apply changed settings/tokens without a restart",
+                         args_hint="[refresh|register [board]|peers|deregister [board]|reload]")
     # Defer to a worker thread: register() runs inside plugin discovery and
     # must never block process startup on network I/O.
     threading.Thread(

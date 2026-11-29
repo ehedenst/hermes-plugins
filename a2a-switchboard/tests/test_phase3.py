@@ -96,9 +96,9 @@ class BackoffTest(unittest.TestCase):  # B10
 class HeartbeatStopTest(unittest.TestCase):  # B11
     def test_stop_ends_heartbeat(self):
         rt = pkg._Runtime()
-        rt._start_heartbeat({"heartbeat_sec": 60})
+        rt._start_heartbeat()
         thread = rt._heartbeat
-        rt._start_heartbeat({})  # second call: no second thread
+        rt._start_heartbeat()  # second call: no second thread
         self.assertIs(rt._heartbeat, thread)
         rt.stop()
         thread.join(timeout=2)
@@ -139,7 +139,7 @@ class ReloadTest(unittest.TestCase):  # B15
         old = pkg._Runtime()
         chan = Chan()
         old._channels = {"fleet": chan}
-        old._start_heartbeat({})
+        old._start_heartbeat()
         setattr(sys, pkg._LIVE_ATTR, old)
         with self.assertLogs(pkg.logger, "INFO"):
             pkg._retire_previous()

@@ -443,7 +443,7 @@ def _hint(code: int, body: Optional[dict], client: GatewayClient) -> str:
     detail = str((body or {}).get("detail") or (body or {}).get("status") or "").strip()
     alias, peer = client.board_name, client.peer_name
     if code == 401:
-        return f"token rejected (401): update name={alias} in A2A_SWITCHBOARD_TOKENS and restart"
+        return f"token rejected (401): update name={alias} in A2A_SWITCHBOARD_TOKENS, then /switchboard reload"
     if code == 403:
         return f"revoked on the board (403): ask an admin to restore {peer!r}, then /switchboard register"
     if code == 409:

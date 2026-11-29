@@ -53,20 +53,26 @@ def _skill_names(skills: Any) -> list[str]:
 
 class GwPeers:
     def __init__(self, boards: list[tuple], self_name: str, hide_unhealthy: bool = False) -> None:
-        """boards: (alias, url) or (alias, url, {"allow": [glob, ...]}) in config order (= precedence).
-        An empty or missing allow list exposes every directory peer."""
-        # http(s) only, so a2a traffic can never be sent to file:/custom schemes
-        self._boards = [(b[0], b[1].rstrip("/")) for b in boards
-                        if urllib.parse.urlparse(b[1]).scheme in ("http", "https")]
-        self._allow = {b[0]: [str(g) for g in (b[2].get("allow") or [])]
-                       for b in boards if len(b) > 2 and isinstance(b[2], dict)}
-        self._self = self_name
-        self._hide_unhealthy = hide_unhealthy
         self._lock = threading.Lock()
-        self._by_board: dict[str, dict[str, dict]] = {}
-        self._meta: dict[str, dict] = {}  # gw name -> {"healthy", "channel"} from the directory
-        self._errors: dict[str, str] = {}  # alias -> why the last fetch gave nothing new
-        self._fetched = 0.0
+        self.configure(boards, self_name, hide_unhealthy)
+
+    def configure(self, boards: list[tuple], self_name: str, hide_unhealthy: bool = False) -> None:
+        """(Re)apply settings; /switchboard reload calls it. Drops the cached directory.
+
+        boards: (alias, url) or (alias, url, {"allow": [glob, ...]}) in config order (= precedence).
+        An empty or missing allow list exposes every directory peer."""
+        with self._lock:
+            # http(s) only, so a2a traffic can never be sent to file:/custom schemes
+            self._boards = [(b[0], b[1].rstrip("/")) for b in boards
+                            if urllib.parse.urlparse(b[1]).scheme in ("http", "https")]
+            self._allow = {b[0]: [str(g) for g in (b[2].get("allow") or [])]
+                           for b in boards if len(b) > 2 and isinstance(b[2], dict)}
+            self._self = self_name
+            self._hide_unhealthy = hide_unhealthy
+            self._by_board: dict[str, dict[str, dict]] = {}
+            self._meta: dict[str, dict] = {}  # gw name -> {"healthy", "channel"} from the directory
+            self._errors: dict[str, str] = {}  # alias -> why the last fetch gave nothing new
+            self._fetched = 0.0
 
     def on_board(self, url: str) -> bool:
         return any(url.startswith(board + "/peer/") for _, board in self._boards)

@@ -67,11 +67,17 @@ plugin reload.
 | `/switchboard deregister [board]` | `DELETE /register`, channel closed, heartbeats stop until `/switchboard register` or a restart |
 | Board check and hints | Startup GET of the board's card (no token) names a wrong URL or a non-switchboard; failed or pending registrations leave a `hint:` in `/switchboard`; a PATCH 413/422/429/5xx no longer falls back to re-minting via POST |
 
+## Phase 5 — reload settings (done)
+
+`/switchboard reload` re-reads settings and tokens and diffs each board's
+spec (URL, tokens, peer name, public URL, local port, channel mode):
+unchanged boards are left alone, changed ones rebuilt, added ones joined,
+removed ones dropped. Global settings and gw/\* filters apply at once.
+
 ## Backlog — feature ideas
 
 | Idea | Value | Effort |
 |------|-------|--------|
-| Reload settings without a gateway restart | Convenience | M |
 | Opt-in metrics hook (request counts and latency per peer) | Fleet observability | M |
 
 ## Non-goals
