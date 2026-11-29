@@ -66,7 +66,7 @@ class GwPeersTest(unittest.TestCase):
         cls.srv = HTTPServer(("127.0.0.1", 0), Board)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.board = f"http://127.0.0.1:{cls.srv.server_port}"
-        switchboard_client.store_caller_token("fleet", "ct_fleet")
+        switchboard_client.store_caller_token("fleet", cls.board, "me", "ct_fleet")
 
     @classmethod
     def tearDownClass(cls):
@@ -169,7 +169,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(rt.register_now(), ["rt: registered, reverse channel on"])
         self.assertIn("registered · channel on", rt.status_lines()[0])
         old = rt._channels["rt"]
-        switchboard_client.store_caller_token("rt", "ct_new")  # re-registration minted a new token
+        switchboard_client.store_caller_token("rt", "http://127.0.0.1:1", "me", "ct_new")  # re-registration minted a new token
         rt.register_now()
         self.assertFalse(old.is_running)
         self.assertEqual(rt._channels["rt"]._token, "ct_new")

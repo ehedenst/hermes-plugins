@@ -259,9 +259,16 @@ class ChannelClient:
     def _forward_local(
         self, method: str, path: str, query: str, headers: dict, body: bytes
     ) -> tuple[int, dict, bytes]:
-        local_url = f"http://{self._local_host}:{self._local_port}{path}"
+        local_netloc = f"{self._local_host}:{self._local_port}"
+        local_url = f"http://{local_netloc}{path}"
         if query:
             local_url += f"?{query}"
+        # The path comes from the board: "@evil.lan/x" or "//evil.lan/x" would move the
+        # host and hand our upstream token to it. Deliver only to our own server.
+        if (not isinstance(path, str) or not path.startswith("/") or path.startswith("//")
+                or urllib.parse.urlsplit(local_url).netloc != local_netloc):
+            logger.warning("a2a-switchboard[%s]: refused envelope path %r", self._peer_name, path)
+            return 400, {"Content-Type": "application/json"}, b'{"error": "invalid path"}'
 
         local_req = urllib.request.Request(
             local_url, data=body if body else None, method=method

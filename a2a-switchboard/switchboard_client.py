@@ -18,16 +18,24 @@ Status-code ladder for PATCH (verified against src/peers.rs 0.7.x):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Union
 
-from hermes_cli.urllib_security import open_credentialed_url
+from hermes_cli.urllib_security import open_credentialed_url, url_origin
+
+try:
+    import fcntl
+except ImportError:  # Windows: thread lock only
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -44,53 +52,102 @@ def _token_store_path() -> Path:
     return Path(home) / _TOKEN_DIRNAME / _TOKEN_FILENAME
 
 
-def load_caller_token(board_name: str) -> str:
-    """Persisted caller_token for a board ('' when none)."""
+def token_key(board_name: str, board_url: str, peer_name: str) -> str:
+    """Store key: a caller token belongs to one alias AND one board origin AND one peer
+    name, so re-pointing an alias at another board never sends it the old token."""
     try:
-        data = json.loads(_token_store_path().read_text(encoding="utf-8"))
-        return str(data.get(board_name, "") or "")
-    except Exception:
+        scheme, host, port = url_origin(board_url)
+    except ValueError:
+        scheme, host, port = "?", board_url, None
+    return f"{board_name} {scheme}://{host}:{port} {peer_name}"
+
+
+_store_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _locked_store():
+    """Serialise read-modify-write of the store across threads (lock) and processes (flock)."""
+    path = _token_store_path()
+    with _store_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield path
+        finally:
+            os.close(fd)  # closing releases the flock
+
+
+def _read_store(path: Path) -> dict[str, str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_store(path: Path, data: dict[str, str]) -> None:
+    # mkstemp creates the file 0600 under a unique name: no window where tokens are
+    # world-readable, and concurrent writers never share a temp file.
+    fd, tmp = tempfile.mkstemp(prefix=".caller_tokens.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def load_caller_token(board_name: str, board_url: str, peer_name: str) -> str:
+    """Persisted caller_token for this board + peer ('' when none).
+
+    A legacy entry keyed by the alias alone (before per-origin keys) is adopted once
+    under the new key; it was minted for whatever URL the alias had at the time."""
+    key = token_key(board_name, board_url, peer_name)
+    data = _read_store(_token_store_path())
+    if key in data or board_name not in data:
+        return str(data.get(key, "") or "")
+    try:
+        with _locked_store() as path:
+            data = _read_store(path)
+            legacy = str(data.pop(board_name, "") or "")
+            if legacy and key not in data:
+                data[key] = legacy
+            _write_store(path, data)
+            return str(data.get(key, "") or "")
+    except OSError as exc:
+        logger.warning("a2a-switchboard[%s]: could not migrate caller_token: %s", board_name, exc)
         return ""
 
 
-def store_caller_token(board_name: str, token: str) -> None:
+def store_caller_token(board_name: str, board_url: str, peer_name: str, token: str) -> None:
     """Persist a minted caller_token (0600 file, atomic replace)."""
-    path = _token_store_path()
+    key = token_key(board_name, board_url, peer_name)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data: dict[str, str] = {}
-        if path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
-        if data.get(board_name) == token:
-            return
-        data[board_name] = token
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        os.chmod(path, 0o600)
+        with _locked_store() as path:
+            data = _read_store(path)
+            if data.get(key) == token:
+                return
+            data[key] = token
+            _write_store(path, data)
         logger.info("a2a-switchboard[%s]: caller_token stored", board_name)
-    except Exception as exc:
+    except OSError as exc:
         logger.warning("a2a-switchboard[%s]: could not store caller_token: %s", board_name, exc)
 
 
-def clear_caller_token(board_name: str) -> None:
-    path = _token_store_path()
+def clear_caller_token(board_name: str, board_url: str, peer_name: str) -> None:
+    key = token_key(board_name, board_url, peer_name)
     try:
-        if not path.exists():
-            return
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if board_name in data:
-            del data[board_name]
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
-    except Exception:
-        pass
+        with _locked_store() as path:
+            data = _read_store(path)
+            if data.pop(key, None) is not None:
+                _write_store(path, data)
+    except OSError as exc:
+        logger.warning("a2a-switchboard[%s]: could not clear caller_token: %s", board_name, exc)
 
 
 class GatewayClient:
@@ -105,7 +162,7 @@ class GatewayClient:
         peer_name: str,
         upstream_token: str = "",
         public_url: str = "",
-        card: Optional[dict] = None,
+        card: Union[dict, Callable[[], Optional[dict]], None] = None,
         local_port: int = 9900,
     ) -> None:
         self.board_name = board_name
@@ -114,7 +171,7 @@ class GatewayClient:
         self.peer_name = peer_name
         self.upstream_token = (upstream_token or "").strip()
         self.public_url = (public_url or "").strip()
-        self.card = card
+        self.card = card  # a dict, or a callable rebuilt on every beat
         self.local_port = local_port
         # POST-only for the process lifetime once a pre-PATCH board answers 405
         self._post_only = False
@@ -123,6 +180,26 @@ class GatewayClient:
         # Non-empty after 403 (revoked) / 409 (name owned by another identity): heartbeats
         # stop until a forced register (/switchboard register) clears it.
         self.halted = ""
+
+    # ── caller token (keyed by alias + board origin + peer name) ─────────
+
+    def caller_token(self) -> str:
+        return load_caller_token(self.board_name, self.url, self.peer_name)
+
+    def _store_caller(self, token: str) -> None:
+        store_caller_token(self.board_name, self.url, self.peer_name, token)
+
+    def _clear_caller(self) -> None:
+        clear_caller_token(self.board_name, self.url, self.peer_name)
+
+    def _card(self) -> Optional[dict]:
+        if not callable(self.card):
+            return self.card
+        try:
+            return self.card()
+        except Exception as exc:  # a broken card must never stop the heartbeat
+            logger.warning("a2a-switchboard[%s]: agent card failed: %s", self.board_name, exc)
+            return None
 
     # ── wire helpers ─────────────────────────────────────────────────────
 
@@ -153,10 +230,13 @@ class GatewayClient:
             # an escaped URLError here used to kill the plugin's whole start
             # thread before it logged anything, leaving every channel down.
             return 0, {}
+        text = raw.decode("utf-8", errors="replace").strip() if raw else ""
         try:
-            return code, (json.loads(raw.decode("utf-8")) if raw else {})
-        except Exception:
-            return code, {}
+            data = json.loads(text) if text else {}
+        except ValueError:
+            # Boards answer validation errors in plain text ("url: ..."); keep it for the log.
+            return code, {"detail": text[:300]}
+        return code, data if isinstance(data, dict) else {}
 
     # ── registration ladder ──────────────────────────────────────────────
 
@@ -181,7 +261,7 @@ class GatewayClient:
         # very first call this is what makes a pre-registered peer (caller
         # token seeded/persisted) resume instead of colliding via POST.
         if not self._post_only:
-            caller = load_caller_token(self.board_name)
+            caller = self.caller_token()
             if caller:
                 code, body = self._heartbeat(caller)
                 self._last_beat = now
@@ -190,7 +270,7 @@ class GatewayClient:
                     return True
                 if code == 401 or code == 404:
                     # dead token / entry deleted — re-mint below
-                    clear_caller_token(self.board_name)
+                    self._clear_caller()
                 elif code == 405:
                     self._post_only = True  # old board, stick to POST
                 elif code in (403, 409):
@@ -204,8 +284,9 @@ class GatewayClient:
         body: dict[str, Any] = {"name": self.peer_name}
         if self.public_url:
             body["url"] = self.public_url
-        if self.card:
-            body["card"] = self.card
+        card = self._card()
+        if card:
+            body["card"] = card
         if self.upstream_token:
             body["upstream_token"] = self.upstream_token
         return self._request("PATCH", "/register", body, caller_token)
@@ -219,16 +300,16 @@ class GatewayClient:
                 self.board_name,
             )
             return False
+        # The board requires url (RegBody.url: String; 422 without it). Without a
+        # public_url, loopback is the honest answer: a remote board can't reach it
+        # directly and serves us over the reverse channel instead.
         body: dict[str, Any] = {
             "name": self.peer_name,
             "url": self.public_url or f"http://127.0.0.1:{self.local_port}/",
         }
-        # A loopback fallback only makes sense for a board on this host;
-        # remote boards would probe an address they can never reach.
-        if not self.public_url and "127.0.0.1" not in self.url and "localhost" not in self.url:
-            del body["url"]
-        if self.card:
-            body["card"] = self.card
+        card = self._card()
+        if card:
+            body["card"] = card
         if self.upstream_token:
             body["upstream_token"] = self.upstream_token
 
@@ -245,7 +326,7 @@ class GatewayClient:
 
         minted = str(resp.get("caller_token") or "")
         if minted:
-            store_caller_token(self.board_name, minted)
+            self._store_caller(minted)
         self._registered = True
         self._last_beat = time.monotonic()
         logger.info(
@@ -265,8 +346,8 @@ class GatewayClient:
                      self.board_name, self.halted)
 
     def deregister(self) -> None:
-        bearer = load_caller_token(self.board_name) or self.token
+        bearer = self.caller_token() or self.token
         if bearer:
             self._request("DELETE", f"/register?name={urllib.parse.quote(self.peer_name, safe='')}", None, bearer)
-        clear_caller_token(self.board_name)
+        self._clear_caller()
         self._registered = False

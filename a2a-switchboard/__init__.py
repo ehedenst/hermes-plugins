@@ -110,11 +110,6 @@ class _Runtime:
             os.environ.get("A2A_SWITCHBOARD_CALLER_TOKENS", ""),
             "A2A_SWITCHBOARD_CALLER_TOKENS",
         )
-        # Seed pre-migrated caller tokens into the 0600 store so the
-        # PATCH-first path finds them uniformly.
-        for alias, seed in caller_seeds.items():
-            if not load_caller_token(alias):
-                store_caller_token(alias, seed)
         upstream = (os.environ.get("A2A_SWITCHBOARD_UPSTREAM_TOKEN", "") or "").strip()
         peer_name = str(cfg.get("peer_name") or os.uname().nodename.split(".")[0]).strip()
         public_url = str(cfg.get("public_url") or "").strip()
@@ -148,10 +143,14 @@ class _Runtime:
             # reach us directly (LAN address for remote boards, loopback for
             # a board on this host). Falls back to the global public_url.
             gw_public = str(gw.get("public_url") or public_url)
-            token = tokens.get(alias) or caller_seeds.get(alias)
+            # Seed a pre-migrated caller token into the 0600 store so the
+            # PATCH-first path finds it uniformly.
+            seed = caller_seeds.get(alias)
+            if seed and not load_caller_token(alias, url, peer_name):
+                store_caller_token(alias, url, peer_name, seed)
+            token = tokens.get(alias) or seed
             if not token:
-                persisted = load_caller_token(alias)
-                token = persisted  # PATCH-only path still works with a stored ct
+                token = load_caller_token(alias, url, peer_name)  # PATCH-only path still works with a stored ct
             if not token:
                 notes.append(f"{alias}: no token (add name={alias}:token=… to A2A_SWITCHBOARD_TOKENS)")
                 continue
@@ -163,7 +162,7 @@ class _Runtime:
                 peer_name=peer_name,
                 upstream_token=upstream,
                 public_url=gw_public,
-                card=_agent_card(),
+                card=lambda: _agent_card(peer_name),  # rebuilt every beat: new skills propagate
                 local_port=local_port,
             )
             ok = client.register(force=True)
@@ -184,18 +183,17 @@ class _Runtime:
     def _sync_channel(self, client: Any, ok: bool) -> str:
         """Open (or reopen) the reverse channel for a board that accepted us.
         Returns '' when the channel is on, else a note saying why not."""
-        from .switchboard_client import load_caller_token
-
         alias = client.board_name
         if client.halted:
             return f"{alias}: halted — {client.halted}"
         # A board is worth a channel when it accepted us OR we hold a
         # stored caller token (entry already accepted earlier).
-        if not (ok or load_caller_token(alias)):
+        caller = client.caller_token()
+        if not (ok or caller):
             return f"{alias}: registration failed (pending/rejected?)"
         if self._ensure_on is False:
             return f"{alias}: ensure_channel_on=false — direct only, no reverse channel"
-        token = load_caller_token(alias) or client.token
+        token = caller or client.token
         with self._lock:
             chan = self._channels.get(alias)
         if chan is not None and chan._token != token:  # re-registration minted a new caller token
@@ -227,8 +225,6 @@ class _Runtime:
         return lines
 
     def status_lines(self) -> list[str]:
-        from .switchboard_client import load_caller_token
-
         with self._lock:
             clients = list(self._clients)
             channels = dict(self._channels)
@@ -238,7 +234,7 @@ class _Runtime:
                      else "registered" if c._registered else "not registered")
             chan = channels.get(c.board_name)
             chan_state = "on" if chan is not None and chan.is_running else "off"
-            ct = "stored" if load_caller_token(c.board_name) else "none"
+            ct = "stored" if c.caller_token() else "none"
             lines.append(f"  {c.board_name}  {c.url}  {state} · channel {chan_state} · caller token {ct}")
         return lines
 
@@ -299,22 +295,40 @@ class _Runtime:
 _runtime = _Runtime()
 
 
-def _agent_card() -> Optional[dict]:
-    """Capability card for the board directory — Hermes skill names included
-    so the directory reflects what this agent offers (refreshed per beat)."""
+def _skill_name(skill_md: Any) -> str:
+    """Frontmatter `name:` of a SKILL.md, else its folder name."""
+    try:
+        head = skill_md.read_text(encoding="utf-8", errors="replace")[:4096]
+    except OSError:
+        head = ""
+    lines = head.splitlines()
+    if lines and lines[0].strip() == "---":
+        for line in lines[1:]:
+            if line.strip() == "---":
+                break
+            key, _, value = line.partition(":")
+            if key.strip() == "name" and value.strip():
+                return value.strip().strip("\"'")
+    return skill_md.parent.name
+
+
+def _agent_card(peer_name: str) -> Optional[dict]:
+    """Capability card for the board directory: one entry per installed Hermes skill
+    (skills/<category>/<skill>/SKILL.md), so the directory reflects what this agent offers."""
     import pathlib
 
     skills_dir = pathlib.Path(
         os.environ.get("HERMES_HOME") or str(pathlib.Path.home() / ".hermes")
     ) / "skills"
     try:
-        skills = sorted(
-            p.name for p in skills_dir.iterdir() if p.is_dir() and not p.name.startswith((".", "_"))
-        )
+        skills = sorted({
+            _skill_name(md) for md in skills_dir.rglob("SKILL.md")
+            if not any(part.startswith((".", "_")) for part in md.relative_to(skills_dir).parts)
+        })
     except OSError:
         skills = []
     return {
-        "name": os.uname().nodename.split(".")[0],
+        "name": peer_name,
         "description": "Hermes Agent (a2a-switchboard plugin)",
         "capabilities": {"streaming": False, "pushNotifications": False},
         "skills": skills,

@@ -96,7 +96,7 @@ class GwPeers:
         with self._lock:  # held across the fetch: concurrent callers wait instead of refetching
             if not self._fetched or time.monotonic() - self._fetched >= _TTL:
                 for alias, board in self._boards:
-                    token = load_caller_token(alias)
+                    token = load_caller_token(alias, board, self._self)
                     if not token:
                         self._by_board.pop(alias, None)
                         self._errors[alias] = "no caller token stored (not registered yet)"

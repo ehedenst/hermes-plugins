@@ -5,33 +5,33 @@ when its fix and its test are committed.
 
 ## Phase 1 — fix in one commit, each with a test
 
-- [ ] **B1. POST /register fails with 422 when `public_url` is empty and the board is remote.**
+- [x] **B1. POST /register fails with 422 when `public_url` is empty and the board is remote.**
   `switchboard_client._register_post` deletes `url` from the body, but the
   board requires it (`RegBody.url: String` in the switchboard's `peers.rs`), so
   serde rejects the request. The board's error is plain text, so the log shows
   `422 {}`. Fix: always send a url (loopback fallback), or refuse to register
   with a clear message. Log the raw response text when it isn't JSON.
-- [ ] **B2. The agent card lists skill categories, not skills.**
+- [x] **B2. The agent card lists skill categories, not skills.**
   `_agent_card()` lists the folders directly under `skills/`, which are
   categories (16 of them on the `hermes` host, which has 92 skills). Fix: list
   every `SKILL.md` and use the skill name, with its description where there is
   one.
-- [ ] **B3. The agent card is never refreshed.**
+- [x] **B3. The agent card is never refreshed.**
   It is built once in `_Runtime.start`, although the docstring says it is
   refreshed on every heartbeat. Its `name` is the hostname rather than
   `peer_name`. Fix: rebuild the card on each beat (cached and cheap), and use
   `peer_name` as its name.
-- [ ] **B4. The caller-token store is keyed by board alias only.**
+- [x] **B4. The caller-token store is keyed by board alias only.**
   Pointing an alias at another board URL sends the old board's caller token to
   the new board. Fix: key by alias + board origin + peer name; migrate old
   keys.
-- [ ] **B5. Writing the caller-token store is unsafe.**
+- [x] **B5. Writing the caller-token store is unsafe.**
   The temp file is created with default permissions and only restricted to
   0600 afterwards. Its fixed name `.tmp` and the lack of a lock let the
   heartbeat thread, `/switchboard register` and other processes overwrite each
   other. Fix: create it with `os.open(..., 0o600)` under a unique name; add a
   process lock and an `fcntl` file lock.
-- [ ] **B6. The envelope path is spliced into the local URL unchecked.**
+- [x] **B6. The envelope path is spliced into the local URL unchecked.**
   `channel_client._forward_local` builds `f"http://127.0.0.1:{port}{path}"`. A
   path like `@evil.lan/x` turns `evil.lan` into the host and sends
   `upstream_token` there. Fix: accept only paths that start with a single `/`;

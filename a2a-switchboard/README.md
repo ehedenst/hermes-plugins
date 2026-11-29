@@ -111,7 +111,8 @@ this agent *directly* (delivery falls back to direct when the channel is
 down). Rules of thumb:
 
 - Firewalled/NAT'd agent → leave empty. The reverse channel carries
-  everything.
+  everything (the plugin registers its loopback address, which the board
+  requires but never needs to reach).
 - Remote board that CAN reach this host on the LAN → set
   `gateways[].public_url` to this host's LAN address
   (`http://<lan-ip>:9900`).
@@ -189,7 +190,7 @@ hermes gateway restart
    board → channel → your A2A server → back:
 
    ```bash
-   CT=$(python3 -c "import json;print(json.load(open('$HOME/.hermes/a2a-switchboard/caller_tokens.json'))['fleet'])")
+   CT=$(python3 -c "import json;d=json.load(open('$HOME/.hermes/a2a-switchboard/caller_tokens.json'));print(next(v for k,v in d.items() if k.startswith('fleet ')))")
    curl -s -m 120 -X POST http://board.lan:9920/peer/hermes-macbook-m1/ \
      -H "Authorization: Bearer $CT" -H "Content-Type: application/json" \
      -d '{"jsonrpc":"2.0","id":"t1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"Reply with exactly one word: PONG"}]}}}'
@@ -231,18 +232,20 @@ Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s 
 ## Operation notes
 
 - **Files the plugin owns**: `~/.hermes/a2a-switchboard/caller_tokens.json`
-  (0600, per-board caller tokens — auto-managed; delete an entry to force a
-  re-mint on the next POST).
+  (0600, caller tokens keyed `<alias> <board origin> <peer_name>`, so
+  re-pointing an alias at another board never reuses the old board's token;
+  auto-managed; delete an entry to force a re-mint on the next POST).
 - **Token rotation on a board** (board reset, new bootstrap token): put the
   new token in `A2A_SWITCHBOARD_TOKENS`, drop the stale alias from
   `A2A_SWITCHBOARD_CALLER_TOKENS` (or delete it from the store file), and
   restart. The plugin re-registers and re-mints automatically.
-- **Peer landss in *pending***: a gateway-class token was used. An admin
+- **Peer lands in *pending***: a gateway-class token was used. An admin
   accepts you on the board's UI; everything else is automatic.
 - **`gateway_only: true`** (default) keeps CLI one-shots fast — registration
   and channels run only in the long-lived gateway/web process.
-- **Heartbeats** re-announce your skill list (from `~/.hermes/skills/`) so
-  the board directory stays current.
+- **Heartbeats** re-announce your skill list (one entry per `SKILL.md` under
+  `$HERMES_HOME/skills/`, rebuilt every beat) so the board directory stays
+  current.
 - **Halt**: a `403` (revoked) or `409` (name owned by another identity) on
   `/register` halts that board: heartbeats stop until you fix the cause and
   run `/switchboard register`.
