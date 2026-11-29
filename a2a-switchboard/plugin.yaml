@@ -7,9 +7,9 @@ description: >
   each, so the fleet can always reach this Hermes even when it sits behind a
   firewall/NAT with no inbound port. All secrets live in .env — nothing
   credential-shaped goes in config.yaml. Pure stdlib, no core patches.
-author: bacnh85
+author: ehedenst
 license: MIT
-homepage: https://github.com/bacnh85/hermes-plugins/tree/main/a2a-switchboard
+homepage: https://github.com/ehedenst/hermes-plugins/tree/main/a2a-switchboard
 tags: [a2a, switchboard, reverse-channel, mesh, standalone]
 # tools.override: patches the built-in a2a tools (_configured_peers,
 # _rpc_url, _http_json) so a2a_list/a2a_call/a2a_orchestrate see the
