@@ -1,316 +1,247 @@
 # a2a-switchboard
 
-Fleet [a2a-switchboard](https://github.com/bacnh85/a2a-switchboard) integration
-for Hermes Agent: **registration + reverse channel** against one or many
-boards.
+Connects a Hermes agent to one or more
+[a2a-switchboard](https://github.com/bacnh85/a2a-switchboard) boards, so the
+fleet can reach it — even behind NAT with no inbound port — and it can reach
+the fleet.
 
 ```
-board A (remote) ──< SSE reverse channel >──┐
-board B (local dev) ──< SSE reverse channel >──┤── this Hermes (zero inbound ports)
-                                            ┘
+board A (remote)    ──< SSE reverse channel >──┐
+board B (local dev) ──< SSE reverse channel >──┴── this Hermes (zero inbound ports)
 ```
 
-Two jobs, one plugin:
+## What it does
 
-1. **Registration** — `POST /register` with each board's gateway/bootstrap
-   token. The board mints a per-peer `caller_token` (disclosed once); the
-   plugin persists it to `~/.hermes/a2a-switchboard/caller_tokens.json`
-   (mode 0600). Steady state is a `PATCH /register` heartbeat every
-   `heartbeat_sec` that re-announces skills/public URL, with the full
-   status-code ladder:
-   `200` keep going · `401/404` caller token dead or entry gone → clear +
-   POST re-mint · `405` pre-PATCH board → POST-only for the process ·
-   `403` revoked / `409` foreign identity → **FAIL, no fallback**.
-2. **Reverse channel** — an outbound SSE connection per board
-   (`GET /channel?name=<peer>`, auto-reconnect 1s → 30s capped backoff).
-   The board delivers inbound A2A requests down the channel; the plugin
-   forwards each to your local inbound A2A server
-   (`127.0.0.1:<A2A_PORT>`, default 9900) authenticated with your
-   `upstream_token`, then posts the response back. A live channel **is**
-   the health signal on the board — no probe port needed.
+- **Registers** this agent with every configured board (`POST /register`,
+  then a `PATCH` heartbeat). The board mints a per-peer caller token, which
+  the plugin keeps in a 0600 file. The heartbeat re-announces your skills:
+  one A2A skill (name, description, category tag) per installed `SKILL.md`.
+- **Holds a reverse channel** (outbound SSE) to each board. Requests the board
+  delivers down the channel are forwarded to your local A2A server and the
+  reply is posted back. A live channel is the board's health signal.
+- **Adds the fleet to your a2a tools**: every accepted directory peer appears
+  as `gw/<board-host>-<board-port>/<name>` in `a2a_list`, `a2a_call` and
+  `a2a_orchestrate`, e.g. `gw/192.168.7.50-9920/vscode-9910`. Calls go
+  through the board under your own name.
+- **Is operable from chat**: `/switchboard` shows status with hints, and
+  subcommands re-register, leave a board, reload settings and show metrics.
 
-Result: any firewalled/NAT'd Hermes is reachable by the fleet through the
-board, and its outbound calls are attributed (`src=<peer_name>`) instead of
-logging as a bootstrap class.
-
-> **This replaces the old core patches.** The previous approach patched
-> `plugins/platforms/a2a/tools.py` / `adapter.py` inside the hermes-agent
-> install — wiped by every `hermes update` and a maintenance trap. This
-> plugin uses only the public `register(ctx)` plugin surface: no core files
-> are touched, and updates can never sweep it away. If your hermes-agent
-> still carries those patches, delete them (this plugin supersedes them;
-> running both causes double registration).
-
----
+Pure stdlib, no Hermes core patches, secrets only in `.env`.
 
 ## Requirements
 
-- Hermes Agent (any recent build with the plugin manager, 2026-08+)
-- An inbound A2A server on this agent (`hermes` a2a platform, port 9900 by
-  default) — the plugin delivers board requests to it
-- Network access from this agent **to** each board (outbound only — that is
-  the whole point)
-- Your token on each board: ask the board operator, or take a
-  gateway/bootstrap token from the board's `data/state.json` / first-run log
-  (gateway token → peer lands in *pending* until an admin accepts you;
-  bootstrap token → auto-accepted)
+- Hermes Agent with the plugin manager (2026-08 or newer), plugins running
+  in-process (`plugins.isolation: in_process`, the default).
+- An inbound A2A server on this agent (Hermes' a2a platform, port 9900 by
+  default) — the plugin delivers board requests to it.
+- Outbound network access to each board.
+- A token per board from its operator: a **bootstrap** token (accepted at
+  once) or a **gateway** token (pending until an admin accepts you).
 
----
-
-## Install
+## Install and update
 
 ```bash
-# from any machine with Hermes (native CLI — recommended)
 hermes plugins install ehedenst/hermes-plugins/a2a-switchboard
+hermes gateway restart        # first install: load the plugin in the gateway
 
-# then restart the gateway so the plugin loads and opens channels
-hermes gateway restart
+hermes plugins update a2a-switchboard   # later: applies in the running gateway
 ```
 
-Manual equivalent (what the native installer does): copy this directory to
-`~/.hermes/plugins/a2a-switchboard/` and restart the gateway.
+## Configure
 
----
+Two places, strictly split: wiring in `$HERMES_HOME/config.yaml`, secrets in
+`$HERMES_HOME/.env`. Changes to either apply with `/switchboard reload`.
 
-## Configure — two files, strict split
-
-### 1. `$HERMES_HOME/config.yaml` — non-secret wiring
-
-Edit `plugins.entries.a2a-switchboard.settings` (the installed
-`settings.yaml` documents every field):
+### Settings (`config.yaml`)
 
 ```yaml
 plugins:
   enabled:
-    - a2a-switchboard          # add to the existing list if present
+    - a2a-switchboard
   entries:
     a2a-switchboard:
       settings:
-        gateways:                          # LIST — register with as many boards as you like
-          - name: fleet                    # alias (referenced by the .env token map)
+        peer_name: macbook                 # your name on every board
+        gateways:
+          - name: fleet                    # alias, matches name= in A2A_SWITCHBOARD_TOKENS
             url: http://board.lan:9920
-            public_url: http://hermes.lan:9900   # optional per-board override
-            peers_allow: [vscode-*, gateway]   # optional: only these directory peers become gw/* (globs)
+            peers_allow: [vscode-*, gateway]   # optional
           - name: dev
             url: http://localhost:9920
-            public_url: http://localhost:9900
-            expose_peers: false                # optional: register here, but list none of its peers
-        peer_name: macbook                 # your name on every board [a-zA-Z0-9._-]
-        public_url: ""                     # global fallback (see below)
-        heartbeat_sec: 60                  # PATCH heartbeat interval (min 60)
-        gateway_only: true                 # channels only in gateway/web processes
-        ensure_channel_on: true            # keep the reverse channel open (default)
-        hide_unhealthy: false              # true = leave unhealthy peers out of gw/*
-        metrics: false                     # true = count a2a calls for /switchboard metrics
+            public_url: http://localhost:9900  # optional
+            expose_peers: false                # optional
+        metrics: true                      # optional
 ```
 
-**`ensure_channel_on` — keep the reverse channel pinned on.** `true` (the
-default) holds the SSE channel to every board even when the board *could*
-reach this agent directly via `public_url`, and the heartbeat revives a
-channel thread that died (host sleep, long network loss). `false` reverts
-to direct-only delivery for boards with a pinned URL.
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `gateways[]` | — | Boards to join: `name` (alias), `url` |
+| `gateways[].public_url` | global `public_url` | Address this board can reach you at directly (see below) |
+| `gateways[].peers_allow` | all | Globs: only these directory peers become gw/* entries |
+| `gateways[].expose_peers` | `true` | `false`: register and keep a channel, but list none of its peers |
+| `peer_name` | short hostname | Your name on every board, `[a-zA-Z0-9._-]`, 1–64 chars |
+| `public_url` | empty | Fallback for `gateways[].public_url` |
+| `heartbeat_sec` | `60` | Heartbeat interval, minimum 60 |
+| `local_port` | `A2A_PORT`, else `9900` | Port of your local A2A server, where delivered requests go (`A2A_PORT` wins when set) |
+| `gateway_only` | `true` | Register and hold channels only in the gateway/web process (CLI one-shots stay fast) |
+| `ensure_channel_on` | `true` | Keep the reverse channel even when the board could reach you directly; `false` = direct only |
+| `hide_unhealthy` | `false` | Leave peers the board reports unhealthy out of gw/* |
+| `metrics` | `false` | Count a2a traffic for `/switchboard metrics` |
 
-**`public_url` — when to set it.** It is the URL a board would use to reach
-this agent *directly* (delivery falls back to direct when the channel is
-down). Rules of thumb:
+**`public_url`:** leave it empty unless a board can really reach this host.
+Empty means the reverse channel carries everything (the plugin registers its
+loopback address, which the board requires but never uses). For a remote
+board on your LAN, use this host's LAN address; for a board on the same host,
+`http://localhost:9900`. A wrong value is worse than none.
 
-- Firewalled/NAT'd agent → leave empty. The reverse channel carries
-  everything (the plugin registers its loopback address, which the board
-  requires but never needs to reach).
-- Remote board that CAN reach this host on the LAN → set
-  `gateways[].public_url` to this host's LAN address
-  (`http://<lan-ip>:9900`).
-- Board running on this same host → `http://localhost:9900`.
-- A wrong value here is worse than empty: the board would pin an address it
-  can never reach. When in doubt, leave it empty.
-
-### 2. `$HERMES_HOME/.env` — ALL secrets (never in config.yaml)
+### Secrets (`.env`)
 
 ```bash
-# Board tokens — one entry per gateway alias, semicolon-separated.
-# gateway token → pending queue (admin accepts); bootstrap → auto-accept.
+# The board's secret that lets you register — one entry per alias
 A2A_SWITCHBOARD_TOKENS=name=fleet:token=agw_XXXX;name=dev:token=agw_YYYY
 
-# Your upstream token — the bearer YOUR inbound A2A server accepts from
-# boards (must match an entry in this agent's A2A_PEER_TOKENS, e.g.
-# 'a2a-switchboard:w10YUE...' or the shared A2A_BEARER_TOKEN).
+# What boards present AS YOU to your A2A server: must be accepted by this
+# agent's A2A_PEER_TOKENS (e.g. a2a-switchboard:w10YUE...) or A2A_BEARER_TOKEN
 A2A_SWITCHBOARD_UPSTREAM_TOKEN=w10YUE...
 
-# OPTIONAL — pre-seed caller tokens when migrating an already-registered
-# peer. Normally you leave this unset: boards mint caller tokens on first
-# registration and the plugin stores them automatically.
+# Optional: pre-seed caller tokens when migrating an already-registered peer.
+# Normally unset — boards mint them and the plugin stores them.
 # A2A_SWITCHBOARD_CALLER_TOKENS=name=fleet:token=agw_ZZZZ
 ```
 
-Token classes, in one breath:
-`A2A_SWITCHBOARD_TOKENS` = the **board's** secret that lets you register ·
-`A2A_SWITCHBOARD_CALLER_TOKENS` = **your per-board identity** the board
-mints for you (never share) · `A2A_SWITCHBOARD_UPSTREAM_TOKEN` = the secret
-**others present as you** when calling your A2A server.
+`.env.example` has the same template with more detail.
 
-If your A2A server uses per-peer tokens, add the upstream token under a
-stable name so boards can call you:
+## Verify
 
-```bash
-# in $HERMES_HOME/.env of THIS agent
-A2A_PEER_TOKENS=existing...,a2a-switchboard:w10YUE...
-```
-
----
-
-## Verify (do not skip)
-
-Restart, then confirm each step:
-
-```bash
-hermes gateway restart
-```
-
-1. **Gateway log** (`~/.hermes/logs/gateway.log`) — expect:
-
-   ```
-   a2a-switchboard[fleet]: registered as 'macbook' (state=accepted, caller_token minted)
-   a2a-switchboard[macbook]: reverse channel → http://board.lan:9920 (local :9900)
-   a2a-switchboard[macbook]: channel connected (HTTP 200)
-   a2a-switchboard[macbook]: hello, chan_secret=4b81…
-   ```
-
-2. **Sockets** — the gateway holds one SSE per board:
+1. `/switchboard` in a gateway chat — each board `registered · channel on`,
+   a `board: a2a-switchboard <version>` line and no `hint:`.
+2. `/switchboard peers` — the board's peers as gw/* entries with health.
+3. Optional round trip through a board (proves board → channel → your A2A
+   server → back):
 
    ```bash
-   lsof -a -p $(pgrep -f "hermes.*gateway run" | head -1) -iTCP -n -P | grep 9920
-   # one ESTABLISHED line per board
-   ```
-
-3. **Directory** — each board lists you healthy:
-
-   ```bash
-   curl -s -H "Authorization: Bearer <your-token-for-the-board>" \
-     http://board.lan:9920/.well-known/agent.json | python3 -m json.tool | grep -A4 macbook
-   # "healthy": true  (a live channel IS the health signal)
-   ```
-
-4. **Round trip** — call yourself THROUGH a board; the reply proves
-   board → channel → your A2A server → back:
-
-   ```bash
-   CT=$(python3 -c "import json;d=json.load(open('$HOME/.hermes/a2a-switchboard/caller_tokens.json'));print(next(v for k,v in d.items() if k.startswith('fleet ')))")
+   CT=$(python3 -c "import json;d=json.load(open('${HERMES_HOME:-$HOME/.hermes}/a2a-switchboard/caller_tokens.json'));print(next(v for k,v in d.items() if k.startswith('fleet ')))")
    curl -s -m 120 -X POST http://board.lan:9920/peer/macbook/ \
      -H "Authorization: Bearer $CT" -H "Content-Type: application/json" \
      -d '{"jsonrpc":"2.0","id":"t1","method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"Reply with exactly one word: PONG"}]}}}'
-   # → TASK_STATE_COMPLETED ... "PONG"
    ```
-
-5. **Board routing log** (operator-side, `data/routing.jsonl`) — your calls
-   show `src: macbook`, not a bootstrap class.
-
-6. **gw/\* peers** — in a chat, `a2a_list` shows every accepted directory
-   peer as `gw/<board-host>-<board-port>/<name>` (yourself excluded), e.g.
-   `gw/192.168.7.50-9920/vscode-9910`; `a2a_call` with that name and
-   `a2a_orchestrate` (matched on the peer's skills) route through the board.
-
-## gw/\* peers in the a2a toolset
-
-On session start or the first `a2a_*` tool call, the plugin swaps three
-functions in Hermes' a2a tools module (`gw_peers.py`):
-
-- `_configured_peers()` — your `a2a_agents` merged over the gw/\* directory
-  entries (explicit entries win). Each gw/\* entry authenticates with the
-  board's stored caller token, so the routing log shows your name. Directory
-  is refetched at most every 60 s; a failed fetch keeps the last listing.
-- `_rpc_url()` — URLs under `<board>/peer/` stay pinned there, trailing slash
-  included, instead of following the peer card to its direct LAN URL.
-- `_http_json()` — requests under `<board>/peer/` never follow redirects
-  (stock urllib would replay the bearer token to the redirect target).
-
-Directory entries whose URL is off the board origin are ignored, as are
-boards without a stored caller token. The board host and port in the name
-keep same-named peers on different boards apart. Per board, `peers_allow`
-(glob list) limits which directory peers appear and `expose_peers: false`
-hides the board's directory entirely; registration and the reverse channel are
-unaffected. The a2a tools still only appear when Hermes' own gate
-is met (`a2a_agents`, `A2A_PORT`, or `platforms.a2a.enabled`). Needs
-`plugins.isolation: in_process` (the default).
-
-Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s tests`
-
----
-
-## Operation notes
-
-- **Files the plugin owns**: `~/.hermes/a2a-switchboard/caller_tokens.json`
-  (0600, caller tokens keyed `<alias> <board origin> <peer_name>`, so
-  re-pointing an alias at another board never reuses the old board's token;
-  auto-managed; delete an entry to force a re-mint on the next POST).
-- **Token rotation on a board** (board reset, new bootstrap token): put the
-  new token in `A2A_SWITCHBOARD_TOKENS`, drop the stale alias from
-  `A2A_SWITCHBOARD_CALLER_TOKENS` (or delete it from the store file), and
-  run `/switchboard reload` (or restart). The plugin re-registers and re-mints
-  automatically.
-- **Peer lands in *pending***: a gateway-class token was used. An admin
-  accepts you on the board's UI; everything else is automatic.
-- **`gateway_only: true`** (default) keeps CLI one-shots fast — registration
-  and channels run only in the long-lived gateway/web process.
-- **Heartbeats** re-announce your skill list (one A2A skill per `SKILL.md`
-  under `$HERMES_HOME/skills/`: id/name and description from its frontmatter,
-  clipped to 300 chars, category folder as tag; rebuilt every beat) so the
-  board directory stays current.
-- **Halt**: a `403` (revoked) or `409` (name owned by another identity) on
-  `/register` halts that board: heartbeats stop until you fix the cause and
-  run `/switchboard register`.
-- **Upgrading**: `hermes plugins update a2a-switchboard` (or re-run
-  `install_plugins.py a2a-switchboard --refresh`), then
-  `hermes gateway restart`.
 
 ## Slash commands
 
 | Command | Does |
-|---|---|
-| `/switchboard` | Status: per board registered / not registered / UNREACHABLE / HALTED / DEREGISTERED, reverse channel on/off, caller token stored; `board:` what the startup check found at the URL; `hint:` what to do about a failed or pending registration; per channel: connected since, last ping, requests ok/failed, last error; cached gw/\* peers (unhealthy ones marked) and directory errors |
-| `/switchboard refresh` | Refetch the peer directory now (ignores the 60 s cache) |
-| `/switchboard register [board]` | Re-run registration now on one board (every board when none is named) and reopen its channel; clears a halt or a deregister |
-| `/switchboard peers` | Every gw/\* peer with health, route (channel/direct) and capabilities; refetches when the cache is stale |
-| `/switchboard reload` | Re-read the plugin settings and the `A2A_SWITCHBOARD_*` tokens (`$HERMES_HOME/.env` first) and apply them without a restart: unchanged boards keep their registration and channel; changed boards are re-registered with a fresh channel; added boards join; removed boards are dropped (their entry stays on the board — deregister first to leave); `heartbeat_sec`, `hide_unhealthy`, `peers_allow` / `expose_peers` take effect at once |
-| `/switchboard metrics` | With `metrics: true`: per gw/\* peer this agent called (outgoing SendMessage) and per board for requests delivered to this agent (incoming): calls, ok, failures by kind (HTTP status, timeout, JSON-RPC error, …), p50/p95/max latency, last call. Counts and timings only, in memory; the summary is written to the log when the plugin stops or the process exits. The board does not tell the receiver who called, so incoming has no per-caller split |
-| `/switchboard deregister [board]` | Leave one board (or all): `DELETE /register`, channel closed, heartbeats stop. `/switchboard register` or a gateway restart rejoins; remove the board from `gateways` to leave for good |
+|---------|------|
+| `/switchboard` | Status (below) |
+| `/switchboard peers` | Every gw/* peer with health, route (channel/direct) and capabilities |
+| `/switchboard refresh` | Refetch the peer directory now (it is cached for 60 s) |
+| `/switchboard register [board]` | Register again now — one board or all — and reopen the channel; clears a halt or a deregister |
+| `/switchboard deregister [board]` | Leave one board or all: entry removed, channel closed, heartbeats stopped until `register` or a restart |
+| `/switchboard reload` | Apply changed settings and tokens without a restart (below) |
+| `/switchboard metrics` | Traffic counts and latency, with `metrics: true` (below) |
 
-Registration state lives in the gateway process, so with `gateway_only: true`
-run `register` / `deregister` / `reload` from a gateway chat; a CLI session says so instead
-(`reload` there only re-applies the gw/\* peer settings). Changing `gateway_only`
-or the plugin code still needs `hermes gateway restart` / `hermes plugins update`.
+`register`, `deregister` and `reload` act on the process that holds the
+registrations — the gateway with `gateway_only: true`; elsewhere they say so
+(`reload` then only re-applies the gw/* settings).
+
+### Status
+
+Per board: `registered`, `not registered`, `UNREACHABLE`, `HALTED (…)` or
+`DEREGISTERED`, the channel state and whether a caller token is stored, then:
+
+- `board:` — what the startup check found at the URL (version, wrong service,
+  unreachable);
+- `channel:` — connected since, last ping, requests ok/failed, last error;
+- `hint:` — what to do about a failed or pending registration (token
+  rejected, revoked, name taken, pending admin approval, …).
+
+Below that, the cached gw/* peers (unhealthy ones marked) and directory
+errors.
+
+### Reload
+
+Re-reads the settings and the `A2A_SWITCHBOARD_*` tokens (`.env` first) and
+compares each board's URL, tokens, peer name, public URL, local port and
+channel mode:
+
+- unchanged boards keep their registration and channel;
+- changed boards are re-registered with a new channel;
+- added boards join;
+- removed boards are dropped, but their entry stays on the board —
+  `deregister` first to leave it.
+
+`heartbeat_sec`, `hide_unhealthy`, `metrics` and the gw/* filters apply at
+once. Changing `peer_name` re-registers everywhere under the new name; the
+old entries stay until removed on the boards. `gateway_only` and plugin code
+changes still need a restart or `hermes plugins update`.
+
+### Metrics
+
+With `metrics: true`, per gw/* peer this agent called (outgoing) and per board
+for requests delivered to this agent (incoming): calls, ok, failures by kind
+(HTTP status, timeout, unreachable, JSON-RPC error), p50/p95/max latency over
+the last 200, last call. Counts and timings only, kept in memory; the summary
+is written to the log when the plugin stops or the process exits. The board
+does not tell the receiver who called, so incoming has no per-caller split.
+
+## How gw/* peers work
+
+On session start and before each `a2a_*` tool call, the plugin swaps three
+functions in Hermes' a2a tools module:
+
+- `_configured_peers()` — your `a2a_agents` merged over the directory entries
+  (explicit entries win). Each gw/* entry uses the board's caller token, so
+  the board attributes calls to you.
+- `_rpc_url()` — calls to `<board>/peer/<name>/` stay on the board instead of
+  following the peer card to its direct address.
+- `_http_json()` — those calls never follow redirects (urllib would replay
+  the token to the redirect target).
+
+Directory entries pointing off the board are ignored, as are boards without a
+stored caller token. A failed directory fetch keeps the last listing. The a2a
+tools themselves only appear when Hermes' own gate is met (`a2a_agents`,
+`A2A_PORT` or `platforms.a2a.enabled`).
+
+## Operation notes
+
+- **Caller-token store:** `$HERMES_HOME/a2a-switchboard/caller_tokens.json`
+  (0600), keyed `<alias> <board origin> <peer_name>`. Delete an entry to force
+  a fresh registration.
+- **Token rotation on a board:** put the new token in
+  `A2A_SWITCHBOARD_TOKENS`, remove the stale caller token (store entry or
+  `A2A_SWITCHBOARD_CALLER_TOKENS`), then `/switchboard reload`.
+- **Pending:** registering with a gateway token leaves you pending until an
+  admin accepts you on the board; `/switchboard` shows a hint meanwhile.
+- **Halt:** `403` (revoked) or `409` (name owned by another identity) stops
+  heartbeats to that board until you fix the cause and run
+  `/switchboard register`.
+- **Unreachable board:** one attempt per heartbeat, logged once, recovery
+  logged; the channel reconnects with backoff (1 s → 30 s).
 
 ## Troubleshooting
 
 | Symptom | Cause → fix |
-|---|---|
-| `POST /register → 401 invalid or missing gateway token` | Board rotated/re-set its tokens. Take the new gateway/bootstrap token from the board, update `A2A_SWITCHBOARD_TOKENS`, then `/switchboard reload` (or restart). |
-| `PATCH /register → 409 peer registered by another identity` | The board entry belongs to a different caller token (re-registered by someone else, or your store was deleted). Ask the board admin to DELETE the entry, clear the alias from the caller store, then `/switchboard register` (or restart). |
-| `PATCH → 403` | Your peer was revoked on that board — the board is halted until an admin restores you; then `/switchboard register`. |
-| Directory shows you but `healthy: false` | You are direct-registered (no channel) and the board cannot reach `public_url`. Fix or empty `public_url` so the reverse channel is authoritative. |
-| Board UI shows "Reverse channel: direct" | No live channel at that moment (channel down, or the start thread died on an unreachable board — fixed: failures are contained and the heartbeat revives dead channels). Check the gateway log for `channel connected`. |
-| Channel connects but requests hang | Is the local A2A server up (`curl http://localhost:9900/health`)? Does its token list accept `A2A_SWITCHBOARD_UPSTREAM_TOKEN`? |
-| Everything worked until `hermes update` | It cannot be the plugin — updates never touch user plugins. Check whether an OLD core patch resurfaced (double registration); remove it. |
-| Log: `no token (add name=<alias>:token=…)` | Alias mismatch: `gateways[].name` must match `name=<alias>` in `A2A_SWITCHBOARD_TOKENS` exactly. |
+|---------|-------------|
+| `/switchboard`: "registration not running in this process" | You are in a CLI session; with `gateway_only: true` only the gateway registers. Use a gateway (Desktop/messaging) chat |
+| `hint: token rejected (401)` | The board rotated its tokens. Update `A2A_SWITCHBOARD_TOKENS`, then `/switchboard reload` |
+| `HALTED (… 409 …)` | Another identity owns your name on that board. Ask the admin to delete the entry (or change `peer_name`), then `/switchboard register` |
+| `HALTED (… 403 …)` | Revoked on that board. Ask the admin to restore you, then `/switchboard register` |
+| `board:` says unreachable or "not an a2a-switchboard" | Wrong `gateways[].url` or network; fix it and `/switchboard reload` |
+| Log: `no token (add name=<alias>:token=…)` | `gateways[].name` must match `name=<alias>` in `A2A_SWITCHBOARD_TOKENS` exactly |
+| Board lists you `healthy: false` | No channel and the board can't reach `public_url`. Empty `public_url` (or fix it) so the channel carries delivery |
+| Channel on, but delivered requests fail | Is the local A2A server up (`curl http://localhost:9900/health`)? Does it accept `A2A_SWITCHBOARD_UPSTREAM_TOKEN`? |
+| A gw/* peer marked `UNHEALTHY` | The board can't reach that peer; check the peer's host. `hide_unhealthy: true` hides such peers |
 
----
-
-## Architecture (for reviewers)
+## Files
 
 | File | Role |
-|---|---|
-| `__init__.py` | `register(ctx)`: settings/env parsing, gateway-only lifecycle, per-board wiring, heartbeat loop |
-| `switchboard_client.py` | `GatewayClient`: POST/PATCH/DELETE ladder, caller-token store (0600, atomic) |
-| `channel_client.py` | `ChannelClient`: SSE (`read1()` — plain `read(n)` starves chunked SSE), `chan_secret` binding, local forward with upstream token, reconnect backoff |
-| `settings.yaml` | Documented template of the config.yaml settings block |
-| `.env.example` | Secret template for `$HERMES_HOME/.env` |
+|------|------|
+| `__init__.py` | `register(ctx)`: settings, runtime (registration, channels, heartbeat, reload), `/switchboard` |
+| `switchboard_client.py` | `GatewayClient`: board check, POST/PATCH/DELETE ladder, hints, caller-token store |
+| `channel_client.py` | `ChannelClient`: SSE reverse channel, delivery to the local A2A server, channel stats |
+| `gw_peers.py` | `GwPeers`: directory fetch, patching of the a2a tools module |
+| `metrics.py` | Opt-in in-memory metrics |
+| `settings.yaml` / `.env.example` | Documented settings and secret templates |
+| `tests/` | Unit tests against a fake board (stdlib only) |
 
-Design constraints honored: pure stdlib (urllib/threading only) · secrets
-only in `.env` · no core patches (public `register(ctx)` surface) ·
-`open_credentialed_url` for credentialed calls (strips Authorization on
-cross-origin redirects) · delivery handled off the SSE reader thread so a
-slow agent turn never stalls the channel.
-
-Live-verified end-to-end (2026-09-08/09, boards 0.7.x): registration +
-heartbeat ladder, dual simultaneous channels, inbound PONG via both boards,
-outbound attributed calls — see repo history (`444d5c7`, `2f96f66`,
-`fcf617c`).
+Contributor notes (tests, install-scan rules, conventions) are in the
+AGENTS notes file next to this README; direction in `PLAN.md`; known issues
+in `TODO.md`. Tested against board v0.8.1.

@@ -60,7 +60,7 @@ def _settings(ctx: Any) -> dict[str, Any]:
     """Plugin settings dict (settings.yaml → config subtree)."""
     cfg: dict[str, Any] = {}
     for key in ("gateways", "peer_name", "public_url", "heartbeat_sec",
-                "idle_timeout_sec", "gateway_only", "local_port",
+                "gateway_only", "local_port",
                 "ensure_channel_on", "hide_unhealthy", "metrics"):
         try:
             v = ctx.get_config(key)

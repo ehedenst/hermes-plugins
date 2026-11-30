@@ -33,14 +33,13 @@ public_url: ""
 # rate-limit /register to 20 req/min per IP.
 heartbeat_sec: 60
 
-# Drop the reverse channel when no request has flowed for this many
-# seconds... 0 = keep it open forever (default; boards ping every 15s to
-# keep the SSE alive, so an idle channel is cheap).
-idle_timeout_sec: 0
+# Port of this agent's inbound A2A server, where channel deliveries go.
+# The A2A_PORT environment variable wins when set; default 9900.
+# local_port: 9900
 
-# Register + open channels in every process (CLI one-shots too)?
-# Default false: only the long-lived gateway process (and the web server)
-# registers. CLI one-shots skip it so `hermes chat -q` stays fast.
+# Register and hold channels only in the long-lived gateway process (and the
+# web server)? Default true: CLI one-shots skip it so `hermes chat -q` stays
+# fast. false = every process registers (CLI commands too).
 gateway_only: true
 
 # Keep the reverse channel OPEN even when the board could reach this agent
