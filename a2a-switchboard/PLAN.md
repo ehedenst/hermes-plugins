@@ -52,4 +52,4 @@ Make a Hermes agent a reliable member of an
 | 4 | Peer filters, board check + hints, `deregister`, `register [board]` (B16) | `eda472b`, `b9b2c52` |
 | 5 | `/switchboard reload` | `f30e504` |
 | 6 | Opt-in metrics | `e983891` |
-| — | Settings docs match the code (B17, B18); docs restructured | `f545753` + this |
+| — | Settings docs match the code (B17, B18); docs restructured | `f545753`, `3ed6020` |
