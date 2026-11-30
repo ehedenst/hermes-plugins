@@ -37,6 +37,11 @@ from typing import Any, Optional
 
 from hermes_cli.urllib_security import open_credentialed_url
 
+try:
+    from .metrics import METRICS
+except ImportError:  # loaded as a top-level module (__init__'s fallback import)
+    from metrics import METRICS  # type: ignore[no-redef]
+
 logger = logging.getLogger(__name__)
 
 # Reconnection backoff caps (protocol rule: 1s → 30s)
@@ -83,6 +88,7 @@ class ChannelClient:
         local_port: int = 9900,
         local_host: str = "127.0.0.1",
         local_auth_token: Optional[str] = None,
+        board_name: str = "",
     ) -> None:
         self._board_url = board_url.rstrip("/")
         self._peer_name = peer_name
@@ -90,6 +96,7 @@ class ChannelClient:
         self._local_host = local_host
         self._local_port = local_port
         self._local_auth_token = (local_auth_token or "").strip()
+        self._board_name = board_name or self._board_url  # metrics key
 
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -312,10 +319,13 @@ class ChannelClient:
             self._peer_name, req_id, method, path,
         )
 
+        started = time.monotonic()
         status, resp_headers, resp_body = self._forward_local(method, path, query, headers, body)
         posted = self._post_response(req_id, status, resp_headers, resp_body, chan_secret)
-        ok = posted and status < 500
+        ok = posted and status < 400
         self._note(served=int(ok), failed=int(not ok))
+        METRICS.record("incoming", self._board_name, ok,
+                       f"HTTP {status}" if posted else "reply not delivered", time.monotonic() - started)
 
     def _forward_local(
         self, method: str, path: str, query: str, headers: dict, body: bytes

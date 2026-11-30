@@ -20,15 +20,18 @@ import json
 import fnmatch
 import logging
 import re
+import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
 from hermes_cli.urllib_security import NoRedirectHandler, url_origin
 
+from .metrics import METRICS
 from .switchboard_client import load_caller_token
 
 logger = logging.getLogger(__name__)
@@ -49,6 +52,20 @@ def _skill_names(skills: Any) -> list[str]:
         if n:
             out.append(str(n))
     return out
+
+
+def _gw_prefix(board: str) -> str:
+    origin = url_origin(board)
+    return f"gw/{origin[1]}-{origin[2]}/"  # board host-port keeps names unique across boards
+
+
+def _outcome(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason):
+        return "timeout"
+    return "unreachable" if isinstance(exc, urllib.error.URLError) else "error"
 
 
 class GwPeers:
@@ -77,6 +94,13 @@ class GwPeers:
     def on_board(self, url: str) -> bool:
         return any(url.startswith(board + "/peer/") for _, board in self._boards)
 
+    def gw_name(self, url: str) -> str:
+        """gw/<host>-<port>/<peer> for a URL under <board>/peer/<peer>/ ('' when off-board)."""
+        for _, board in self._boards:
+            if url.startswith(board + "/peer/"):
+                return _gw_prefix(board) + url[len(board) + 6:].split("/", 1)[0]
+        return ""
+
     def _fetch(self, board: str, token: str, allow: list[str]) -> tuple[dict[str, dict], dict[str, dict]]:
         # board is http(s)-only (filtered in __init__); parse errors are caught in peers()
         req = urllib.request.Request(board + "/.well-known/agent.json",  # noqa: S310  # nosec B310
@@ -84,7 +108,7 @@ class GwPeers:
         with _opener.open(req, timeout=_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         origin = url_origin(board)
-        prefix = f"gw/{origin[1]}-{origin[2]}/"  # board host-port keeps names unique across boards
+        prefix = _gw_prefix(board)
         out: dict[str, dict] = {}
         meta: dict[str, dict] = {}
         for p in (data.get("peers") if isinstance(data, dict) else None) or []:
@@ -227,8 +251,20 @@ class GwPeers:
                 return orig_http(url, headers, timeout, method, data)
             # on_board() => http(s) board URL. Errors propagate like the stock _http_json.
             req = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310  # nosec B310
-            with _opener.open(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            if method != "POST" or not METRICS.enabled:  # card GETs are not calls
+                with _opener.open(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            started = time.monotonic()
+            try:
+                with _opener.open(req, timeout=timeout) as resp:
+                    result = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                METRICS.record("outgoing", self.gw_name(url), False, _outcome(exc), time.monotonic() - started)
+                raise
+            rpc_error = isinstance(result, dict) and "error" in result
+            METRICS.record("outgoing", self.gw_name(url), not rpc_error, "JSON-RPC error",
+                           time.monotonic() - started)
+            return result
 
         mod._configured_peers, mod._rpc_url, mod._http_json = _configured_peers, _rpc_url, _http_json
         setattr(mod, _MARK, self)

@@ -101,6 +101,7 @@ plugins:
         gateway_only: true                 # channels only in gateway/web processes
         ensure_channel_on: true            # keep the reverse channel open (default)
         hide_unhealthy: false              # true = leave unhealthy peers out of gw/*
+        metrics: false                     # true = count a2a calls for /switchboard metrics
 ```
 
 **`ensure_channel_on` — keep the reverse channel pinned on.** `true` (the
@@ -270,6 +271,7 @@ Self-check: `PYTHONPATH=<hermes-agent checkout> python3 -m unittest discover -s 
 | `/switchboard register [board]` | Re-run registration now on one board (every board when none is named) and reopen its channel; clears a halt or a deregister |
 | `/switchboard peers` | Every gw/\* peer with health, route (channel/direct) and capabilities; refetches when the cache is stale |
 | `/switchboard reload` | Re-read the plugin settings and the `A2A_SWITCHBOARD_*` tokens (`$HERMES_HOME/.env` first) and apply them without a restart: unchanged boards keep their registration and channel; changed boards are re-registered with a fresh channel; added boards join; removed boards are dropped (their entry stays on the board — deregister first to leave); `heartbeat_sec`, `hide_unhealthy`, `peers_allow` / `expose_peers` take effect at once |
+| `/switchboard metrics` | With `metrics: true`: per gw/\* peer this agent called (outgoing SendMessage) and per board for requests delivered to this agent (incoming): calls, ok, failures by kind (HTTP status, timeout, JSON-RPC error, …), p50/p95/max latency, last call. Counts and timings only, in memory; the summary is written to the log when the plugin stops or the process exits. The board does not tell the receiver who called, so incoming has no per-caller split |
 | `/switchboard deregister [board]` | Leave one board (or all): `DELETE /register`, channel closed, heartbeats stop. `/switchboard register` or a gateway restart rejoins; remove the board from `gateways` to leave for good |
 
 Registration state lives in the gateway process, so with `gateway_only: true`

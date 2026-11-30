@@ -85,3 +85,8 @@ Features, see PLAN.md. Fixed along the way:
 ## Phase 5 — reload settings (done)
 
 Feature, see PLAN.md. No bugs found.
+
+## Phase 6 — opt-in metrics (done)
+
+Feature, see PLAN.md. Channel request counts now treat 4xx replies as failed
+(was: only 5xx), matching the metrics.

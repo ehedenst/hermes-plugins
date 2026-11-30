@@ -74,11 +74,21 @@ spec (URL, tokens, peer name, public URL, local port, channel mode):
 unchanged boards are left alone, changed ones rebuilt, added ones joined,
 removed ones dropped. Global settings and gw/\* filters apply at once.
 
+## Phase 6 — opt-in metrics (done)
+
+`metrics: true` + `/switchboard metrics`: outgoing calls per gw/\* peer and
+incoming requests per board, with outcomes and p50/p95/max latency, kept in
+memory and written to the log on plugin stop and process exit. Incoming has
+no per-caller split: the board (v0.8.1) strips `X-Gateway-Caller` and its
+channel envelope carries no caller.
+
 ## Backlog — feature ideas
 
 | Idea | Value | Effort |
 |------|-------|--------|
-| Opt-in metrics hook (request counts and latency per peer) | Fleet observability | M |
+| Metrics: periodic summary log line | Trends without running the command | S |
+| Metrics: export (Prometheus text file or the Langfuse plugin) | Dashboards and alerts | M |
+| Incoming per-caller metrics | Needs the board to send the caller (`src`) in the channel envelope; v0.8.1 doesn't | — |
 
 ## Non-goals
 

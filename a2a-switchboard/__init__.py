@@ -27,6 +27,7 @@ automatic (a board entry surviving a restart is the desired steady state).
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import re
@@ -60,7 +61,7 @@ def _settings(ctx: Any) -> dict[str, Any]:
     cfg: dict[str, Any] = {}
     for key in ("gateways", "peer_name", "public_url", "heartbeat_sec",
                 "idle_timeout_sec", "gateway_only", "local_port",
-                "ensure_channel_on", "hide_unhealthy"):
+                "ensure_channel_on", "hide_unhealthy", "metrics"):
         try:
             v = ctx.get_config(key)
         except Exception:
@@ -89,6 +90,11 @@ def _wait_for_gateway(timeout: float = _GATEWAY_WAIT_SEC, step: float = 0.5) -> 
             return False
         time.sleep(step)
     return True
+
+
+def _metrics() -> Any:
+    from .metrics import METRICS
+    return METRICS
 
 
 def _env(key: str) -> str:
@@ -297,6 +303,7 @@ class _Runtime:
                 token=token,
                 local_port=self._local_port,
                 local_auth_token=client.upstream_token or None,
+                board_name=alias,
             )
             with self._lock:
                 self._channels[alias] = chan
@@ -400,6 +407,7 @@ class _Runtime:
 
     def stop(self) -> None:
         """Stop the heartbeat and every reverse channel (shutdown, or a newer copy taking over)."""
+        _metrics().log_summary("plugin stop")
         self._stop.set()
         with self._lock:
             channels, self._channels = self._channels, {}
@@ -565,7 +573,7 @@ def _register_gw_peers(ctx: Any, cfg: dict[str, Any]) -> Any:
     return gw
 
 
-_USAGE = "Usage: /switchboard [refresh|register [board]|peers|deregister [board]|reload]"
+_USAGE = "Usage: /switchboard [refresh|register [board]|peers|deregister [board]|reload|metrics]"
 
 
 def _switchboard_command(gw: Any, cfg: dict[str, Any], ctx: Any = None) -> Any:
@@ -581,10 +589,15 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any], ctx: Any = None) -> Any:
         peer_name = _peer_name(cfg)
         why_idle = ("gateway_only=true" if cfg.get("gateway_only", True)
                     else "startup has not run here yet")
+        if sub == "metrics" and len(args) == 1:
+            if not _metrics().enabled:
+                return "Metrics are off. Set metrics: true in the plugin settings, then /switchboard reload."
+            return "\n".join(_metrics().lines())
         if sub == "reload" and len(args) == 1:
             if ctx is None:
                 return "Reload is not available here."
             cfg = current["cfg"] = _settings(ctx)
+            _metrics().enable(cfg.get("metrics") is True)
             lines = ["Settings reloaded."]
             if gw is not None:
                 gw.configure(_gw_boards(cfg), _peer_name(cfg), hide_unhealthy=cfg.get("hide_unhealthy") is True)
@@ -640,6 +653,9 @@ def _switchboard_command(gw: Any, cfg: dict[str, Any], ctx: Any = None) -> Any:
 def register(ctx) -> None:
     """PluginManager entry point."""
     cfg = _settings(ctx)
+    metrics = _metrics()
+    metrics.enable(cfg.get("metrics") is True)
+    atexit.register(metrics.log_summary, "process exit")  # a gateway restart without plugin shutdown
     if not cfg.get("gateways"):
         logger.info("a2a-switchboard: no settings.gateways configured — inactive")
         # Stopping joins channel threads: never on the plugin-discovery thread.
@@ -651,8 +667,9 @@ def register(ctx) -> None:
                                      "register [board] = re-run registration now (clears a halt); "
                                      "peers = gw/* peers with health; "
                                      "deregister [board] = leave a board; "
-                                     "reload = apply changed settings/tokens without a restart",
-                         args_hint="[refresh|register [board]|peers|deregister [board]|reload]")
+                                     "reload = apply changed settings/tokens without a restart; "
+                                     "metrics = a2a call counts and latency (metrics: true)",
+                         args_hint="[refresh|register [board]|peers|deregister [board]|reload|metrics]")
     # Defer to a worker thread: register() runs inside plugin discovery and
     # must never block process startup on network I/O.
     threading.Thread(
